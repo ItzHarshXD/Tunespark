@@ -207,21 +207,50 @@ data class YouTubeClient(
             useSignatureTimestamp = true
         )
 
+        private const val USER_AGENT_VISIONOS_SAFARI =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
         /**
-         * Internal YT client for an unreleased YT client. May stop working at any time.
+         * Apple Vision Pro client. Exempt from the GVS proof-of-origin requirement that
+         * YouTube began enforcing on ANDROID_VR and IOS in August 2026, so its stream
+         * URLs serve the whole track instead of stopping after the ~1 MB cold-start
+         * allowance (HTTP 403 mid-song). Needs no cipher deobfuscation.
+         *
+         * Requires a visitorData to clear YouTube's bot check; `toContext` supplies the
+         * active visitor identity. The resolver also makes sure one is fetched lazily.
          */
         val VISIONOS = YouTubeClient(
             clientName = "VISIONOS",
-            clientVersion = "0.1",
+            clientVersion = "1.02",
             clientId = "101",
-            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            userAgent = USER_AGENT_VISIONOS_SAFARI,
             osName = "visionOS",
-            osVersion = "1.3.21O771",
+            osVersion = "26.5.23O471",
             deviceMake = "Apple",
-            deviceModel = "RealityDevice14,1",
+            deviceModel = "RealityDevice17,1",
             friendlyName = "visionOS",
             loginSupported = false,
             useSignatureTimestamp = false
+        )
+
+        /**
+         * Same visionOS client as NewPipeExtractor / InterTune declare it. Tried after
+         * [VISIONOS] in case YouTube changes which client version or user agent it accepts.
+         */
+        val VISIONOS_APP = VISIONOS.copy(
+            clientVersion = "1.02",
+            userAgent = "com.google.ios.youtube/1.02 (RealityDevice17,1; U; visionOS 2_3)",
+            osVersion = "2.3.21O5565d",
+            deviceModel = "RealityDevice17,1",
+            friendlyName = "visionOS (app)"
+        )
+
+        /** Newer visionOS app declaration, another fallback variant. */
+        val VISIONOS_1_04 = VISIONOS.copy(
+            clientVersion = "1.04",
+            userAgent = "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)",
+            osVersion = "26.6.0.23O770",
+            friendlyName = "visionOS 1.04"
         )
 
         /**

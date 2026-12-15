@@ -25,7 +25,8 @@ object TtsService {
 
     suspend fun generateGeminiTts(context: Context, apiKey: String, text: String): File = withContext(Dispatchers.IO) {
         val cleanApiKey = apiKey.trim()
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-tts-preview:generateContent?key=$cleanApiKey"
+        val modelId = SessionManager.getSelectedGeminiTtsModelId(context) ?: "gemini-3.1-flash-tts-preview"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=$cleanApiKey"
         
         // Build request body according to the official Gemini API documentation
         val requestJson = JSONObject().apply {
@@ -238,7 +239,10 @@ object TtsService {
         }
     }
 
-    private suspend fun findWorkingTextModel(apiKey: String): String = withContext(Dispatchers.IO) {
+    private suspend fun findWorkingTextModel(apiKey: String, preferredModelId: String? = null): String = withContext(Dispatchers.IO) {
+        if (!preferredModelId.isNullOrBlank()) {
+            return@withContext "models/${preferredModelId.removePrefix("models/")}"
+        }
         val cleanApiKey = apiKey.trim()
         val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$cleanApiKey"
 
@@ -300,10 +304,11 @@ object TtsService {
         briefingArticle: BriefingArticle? = null,
         musicContextData: MusicContextData? = null,
         musicContextLyrics: String? = null,
-        customInstructions: String? = null
+        customInstructions: String? = null,
+        selectedTextModelId: String? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanApiKey = apiKey.trim()
-        val modelName = findWorkingTextModel(cleanApiKey)
+        val modelName = findWorkingTextModel(cleanApiKey, selectedTextModelId)
         val url = "https://generativelanguage.googleapis.com/v1beta/$modelName:generateContent?key=$cleanApiKey"
 
         val prompt = StringBuilder().apply {
@@ -530,7 +535,8 @@ object TtsService {
                     briefingArticle = briefingArticle,
                     musicContextData = musicContextData,
                     musicContextLyrics = musicContextLyrics,
-                    customInstructions = SessionManager.getCustomInstructions(context)
+                    customInstructions = SessionManager.getCustomInstructions(context),
+                    selectedTextModelId = SessionManager.getSelectedGeminiTextModelId(context)
                 )
                 android.util.Log.d("TtsService", "Generated script (Attempt $attempt): $script")
 

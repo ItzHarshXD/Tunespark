@@ -407,6 +407,18 @@ object SessionManager {
         getPrefs(context).edit().putBoolean(KEY_SHOW_TIME_WEATHER, show).apply()
     }
 
+    private val GEMINI_TEXT_MODEL_IDS = mapOf(
+        "Gemini 3.8 Flash" to "gemini-3.8-flash",
+        "Gemini 3.6 Flash" to "gemini-3.6-flash",
+        "Gemini 3.1 Flash Lite" to "gemini-3.1-flash-lite"
+    )
+
+    private val GEMINI_TTS_MODEL_IDS = mapOf(
+        "Gemini 3.8 Flash TTS" to "gemini-3.8-flash-tts",
+        "Gemini 3.8 Flash-Lite TTS" to "gemini-3.8-flash-lite-tts",
+        "Gemini 3.1 Flash TTS" to "gemini-3.1-flash-tts-preview"
+    )
+
     fun getSelectedGeminiTextModel(context: Context): String {
         return getPrefs(context).getString(KEY_SELECTED_GEMINI_TEXT_MODEL, "Gemini 3.5 Flash Lite") ?: "Gemini 3.5 Flash Lite"
     }
@@ -415,6 +427,13 @@ object SessionManager {
         getPrefs(context).edit().putString(KEY_SELECTED_GEMINI_TEXT_MODEL, model).apply()
     }
 
+    /** Resolves the selected text model display name to its API model ID, or null for dynamic discovery. */
+    fun getSelectedGeminiTextModelId(context: Context): String? {
+        return GEMINI_TEXT_MODEL_IDS[getSelectedGeminiTextModel(context)]
+    }
+
+    fun resolveGeminiTextModelId(displayName: String): String? = GEMINI_TEXT_MODEL_IDS[displayName]
+
     fun getSelectedGeminiTtsModel(context: Context): String {
         return getPrefs(context).getString(KEY_SELECTED_GEMINI_TTS_MODEL, "Gemini 3.1 Flash TTS") ?: "Gemini 3.1 Flash TTS"
     }
@@ -422,6 +441,13 @@ object SessionManager {
     fun saveSelectedGeminiTtsModel(context: Context, model: String) {
         getPrefs(context).edit().putString(KEY_SELECTED_GEMINI_TTS_MODEL, model).apply()
     }
+
+    /** Resolves the selected TTS model display name to its API model ID, or null for the default. */
+    fun getSelectedGeminiTtsModelId(context: Context): String? {
+        return GEMINI_TTS_MODEL_IDS[getSelectedGeminiTtsModel(context)]
+    }
+
+    fun resolveGeminiTtsModelId(displayName: String): String? = GEMINI_TTS_MODEL_IDS[displayName]
 
     fun getSelectedElevenLabsModel(context: Context): String {
         return getPrefs(context).getString(KEY_SELECTED_ELEVENLABS_MODEL, "Eleven v3") ?: "Eleven v3"

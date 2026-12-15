@@ -275,6 +275,8 @@ fun AiVoiceScreen(
 
             val geminiTextModels = remember {
                 listOf(
+                    "Gemini 3.8 Flash",
+                    "Gemini 3.6 Flash",
                     "Gemini 3.1 Flash Lite",
                     "Gemini 3.5 Flash",
                     "Gemini 3.5 Flash Lite",
@@ -285,7 +287,6 @@ fun AiVoiceScreen(
                     "Gemini 2.5 Pro",
                     "Gemini 3 Flash",
                     "Gemini 3.1 Pro",
-                    "Gemini 3.6 Flash",
                     "Gemma 4 26B",
                     "Gemma 4 31B"
                 )
@@ -414,6 +415,8 @@ fun AiVoiceScreen(
 
             val geminiTtsModels = remember {
                 listOf(
+                    "Gemini 3.8 Flash TTS",
+                    "Gemini 3.8 Flash-Lite TTS",
                     "Gemini 3.1 Flash TTS",
                     "Gemini 2.5 Flash TTS",
                     "Gemini 2.5 Pro TTS"

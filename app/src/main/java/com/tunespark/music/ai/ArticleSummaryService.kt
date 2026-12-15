@@ -85,7 +85,11 @@ object ArticleSummaryService {
         }
 
         val prompt = buildSummaryPrompt(articleTitle, cleanedText)
-        val summary = GeminiTextGenerator.generateText(apiKey, prompt)
+        val summary = GeminiTextGenerator.generateText(
+            apiKey,
+            prompt,
+            SessionManager.getSelectedGeminiTextModelId(context)
+        )
 
         // If the model returned the sentinel (e.g. it decided the content was
         // unusable), treat it as unscraped and cache it.

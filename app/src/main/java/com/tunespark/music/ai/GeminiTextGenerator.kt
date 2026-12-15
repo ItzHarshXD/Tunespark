@@ -36,9 +36,13 @@ object GeminiTextGenerator {
      * @param prompt The prompt to send.
      * @return The generated text, trimmed.
      */
-    suspend fun generateText(apiKey: String, prompt: String): String = withContext(Dispatchers.IO) {
+    suspend fun generateText(
+        apiKey: String,
+        prompt: String,
+        selectedTextModelId: String? = null
+    ): String = withContext(Dispatchers.IO) {
         val cleanApiKey = apiKey.trim()
-        val modelName = findWorkingTextModel(cleanApiKey)
+        val modelName = findWorkingTextModel(cleanApiKey, selectedTextModelId)
         val url = "https://generativelanguage.googleapis.com/v1beta/$modelName:generateContent?key=$cleanApiKey"
 
         val requestJson = JSONObject().apply {
@@ -94,7 +98,10 @@ object GeminiTextGenerator {
      * Prefers `gemini-3.1-flash-lite` (same preference as the existing
      * AI commentary pipeline), falling back to a hardcoded default.
      */
-    suspend fun findWorkingTextModel(apiKey: String): String = withContext(Dispatchers.IO) {
+    suspend fun findWorkingTextModel(apiKey: String, preferredModelId: String? = null): String = withContext(Dispatchers.IO) {
+        if (!preferredModelId.isNullOrBlank()) {
+            return@withContext "models/${preferredModelId.removePrefix("models/")}"
+        }
         val cleanApiKey = apiKey.trim()
         val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$cleanApiKey"
 
