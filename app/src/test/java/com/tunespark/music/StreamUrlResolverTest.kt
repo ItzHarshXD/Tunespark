@@ -24,10 +24,27 @@ class StreamUrlResolverTest {
     @Test
     fun prefersTokenExemptVisionOsClientsBeforeLegacyClients() {
         val clients = StreamUrlResolver.clients
-        assertEquals("VISIONOS", clients.first().clientName)
+        val first = clients.first()
+        assertEquals("VISIONOS", first.clientName)
+        assertEquals("0.1", first.clientVersion)
+        assertEquals("MOBILE", first.platform)
+        assertEquals("VISION_OS", first.osName)
+        assertTrue(first.useMusicPlayerEndpoint)
+
         val visionOsCount = clients.takeWhile { it.clientName == "VISIONOS" }.size
         assertTrue(visionOsCount >= 2)
-        assertTrue(clients.indexOfFirst { it.clientName == "IOS" } > visionOsCount)
-        assertTrue(clients.indexOfFirst { it.clientName == "ANDROID_VR" } > visionOsCount)
+
+        val producerIndex = clients.indexOfFirst { it.clientName == "IOS_PRODUCER" }
+        val legacyIndex = clients.indexOfFirst { it.clientName == "ANDROID_VR" }
+        assertTrue(producerIndex > visionOsCount - 1)
+        assertTrue(producerIndex < legacyIndex)
+        assertTrue(clients.indexOfFirst { it.clientName == "IOS" } > legacyIndex)
+    }
+
+    @Test
+    fun sanitizesVisitorDataBeforeSendingIt() {
+        assertEquals("CgtExampleVisitor", StreamUrlResolver.sanitizeVisitorData(" Cgt\nExample\tVisitor "))
+        assertNull(StreamUrlResolver.sanitizeVisitorData("   "))
+        assertNull(StreamUrlResolver.sanitizeVisitorData("bad\u0000value"))
     }
 }

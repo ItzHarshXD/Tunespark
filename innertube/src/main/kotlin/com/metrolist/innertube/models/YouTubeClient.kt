@@ -13,6 +13,7 @@ data class YouTubeClient(
     val deviceMake: String? = null,
     val deviceModel: String? = null,
     val androidSdkVersion: String? = null,
+    val platform: String? = null,
     val buildId: String? = null,
     val cronetVersion: String? = null,
     val packageName: String? = null,
@@ -22,7 +23,26 @@ data class YouTubeClient(
     val useSignatureTimestamp: Boolean = false,
     val isEmbedded: Boolean = false,
     val useWebPoTokens: Boolean = false,
+    /**
+     * Player calls for this client are sent to `music.youtube.com` with music
+     * Origin/Referer headers. Other clients are sent to `www.youtube.com`,
+     * matching current upstream client behaviour.
+     */
+    val useMusicPlayerEndpoint: Boolean = false,
 ) {
+    /** Whether requests for this client should use the YouTube Music origin. */
+    val usesMusicOrigin: Boolean
+        get() = useMusicPlayerEndpoint || clientName == "WEB_REMIX"
+
+    val origin: String
+        get() = if (usesMusicOrigin) ORIGIN_YOUTUBE_MUSIC else ORIGIN_YOUTUBE
+
+    val referer: String
+        get() = if (usesMusicOrigin) REFERER_YOUTUBE_MUSIC else REFERER_YOUTUBE
+
+    val playerApiUrl: String
+        get() = if (usesMusicOrigin) "${API_URL_YOUTUBE_MUSIC}player" else "${API_URL_YOUTUBE}player"
+
     fun toContext(locale: YouTubeLocale, visitorData: String?, dataSyncId: String?) = Context(
         client = Context.Client(
             clientName = clientName,
@@ -32,6 +52,7 @@ data class YouTubeClient(
             deviceMake = deviceMake,
             deviceModel = deviceModel,
             androidSdkVersion = androidSdkVersion,
+            platform = platform,
             gl = locale.gl,
             hl = locale.hl,
             visitorData = visitorData
@@ -48,16 +69,20 @@ data class YouTubeClient(
         const val REFERER_YOUTUBE_MUSIC = "$ORIGIN_YOUTUBE_MUSIC/"
         const val API_URL_YOUTUBE_MUSIC = "$ORIGIN_YOUTUBE_MUSIC/youtubei/v1/"
 
+        const val ORIGIN_YOUTUBE = "https://www.youtube.com"
+        const val REFERER_YOUTUBE = "$ORIGIN_YOUTUBE/"
+        const val API_URL_YOUTUBE = "$ORIGIN_YOUTUBE/youtubei/v1/"
+
         val WEB = YouTubeClient(
             clientName = "WEB",
-            clientVersion = "2.20260213.00.00",
+            clientVersion = "2.20260708.00.00",
             clientId = "1",
             userAgent = USER_AGENT_WEB,
         )
 
         val WEB_REMIX = YouTubeClient(
             clientName = "WEB_REMIX",
-            clientVersion = "1.20260213.01.00",
+            clientVersion = "1.20260707.12.00",
             clientId = "67",
             userAgent = USER_AGENT_WEB,
             loginSupported = true,
@@ -67,7 +92,7 @@ data class YouTubeClient(
 
         val WEB_CREATOR = YouTubeClient(
             clientName = "WEB_CREATOR",
-            clientVersion = "1.20260213.00.00",
+            clientVersion = "1.20260708.06.00",
             clientId = "62",
             userAgent = USER_AGENT_WEB,
             loginSupported = true,
@@ -77,7 +102,7 @@ data class YouTubeClient(
 
         val TVHTML5 = YouTubeClient(
             clientName = "TVHTML5",
-            clientVersion = "7.20260213.00.00",
+            clientVersion = "7.20260707.07.00",
             clientId = "7",
             userAgent = "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
             loginSupported = true,
@@ -103,10 +128,14 @@ data class YouTubeClient(
 
         val IOS = YouTubeClient(
             clientName = "IOS",
-            clientVersion = "21.03.1",
+            clientVersion = "21.26.4",
             clientId = "5",
-            userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)",
-            osVersion = "18.2.22C152",
+            userAgent = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            osName = "iPhone",
+            osVersion = "18.3.2.22D82",
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+            friendlyName = "iOS",
         )
 
         val MOBILE = YouTubeClient(
@@ -211,13 +240,37 @@ data class YouTubeClient(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
         /**
-         * Apple Vision Pro client. Exempt from the GVS proof-of-origin requirement that
-         * YouTube began enforcing on ANDROID_VR and IOS in August 2026, so its stream
-         * URLs serve the whole track instead of stopping after the ~1 MB cold-start
-         * allowance (HTTP 403 mid-song). Needs no cipher deobfuscation.
+         * Tokenless visionOS 0.1 client — the current upstream (Metrolist / InnerTubeX)
+         * token-exempt audio fallback. It is exempt from the GVS proof-of-origin
+         * requirement that YouTube enforces on ANDROID_VR and IOS, so its direct URLs
+         * serve the whole track instead of stopping after the ~1 MB cold-start
+         * allowance (HTTP 403 mid-song). `platform = MOBILE` is part of the current
+         * verified profile; without it clean mobile sessions can be rejected.
          *
          * Requires a visitorData to clear YouTube's bot check; `toContext` supplies the
-         * active visitor identity. The resolver also makes sure one is fetched lazily.
+         * active visitor identity. The resolver also makes sure one is fetched lazily
+         * and refreshes it from player responses.
+         */
+        val VISIONOS_0_1 = YouTubeClient(
+            clientName = "VISIONOS",
+            clientVersion = "0.1",
+            clientId = "101",
+            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+            osName = "VISION_OS",
+            osVersion = "1.3",
+            deviceMake = "Apple",
+            deviceModel = "RealityDevice14,1",
+            platform = "MOBILE",
+            friendlyName = "visionOS 0.1",
+            loginSupported = false,
+            useSignatureTimestamp = false,
+            useMusicPlayerEndpoint = true,
+        )
+
+        /**
+         * Apple Vision Pro 1.02 client. Also exempt from the GVS proof-of-origin
+         * requirement, kept as the first fallback behind [VISIONOS_0_1] in case
+         * YouTube changes which visionOS version/user agent it accepts.
          */
         val VISIONOS = YouTubeClient(
             clientName = "VISIONOS",
@@ -228,14 +281,16 @@ data class YouTubeClient(
             osVersion = "26.5.23O471",
             deviceMake = "Apple",
             deviceModel = "RealityDevice17,1",
-            friendlyName = "visionOS",
+            friendlyName = "visionOS 1.02",
             loginSupported = false,
-            useSignatureTimestamp = false
+            useSignatureTimestamp = false,
+            useMusicPlayerEndpoint = true,
         )
 
         /**
          * Same visionOS client as NewPipeExtractor / InterTune declare it. Tried after
-         * [VISIONOS] in case YouTube changes which client version or user agent it accepts.
+         * [VISIONOS_0_1] and [VISIONOS] in case YouTube changes which client version
+         * or user agent it accepts.
          */
         val VISIONOS_APP = VISIONOS.copy(
             clientVersion = "1.02",
@@ -251,6 +306,25 @@ data class YouTubeClient(
             userAgent = "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)",
             osVersion = "26.6.0.23O770",
             friendlyName = "visionOS 1.04"
+        )
+
+        /**
+         * Tokenless iOS Producer client (client id 92). Current upstream evidence shows
+         * anonymous requests return a complete progressive itag 18 (360p muxed AAC)
+         * stream for normal, explicit and made-for-kids media without throttling or
+         * cipher processing. Lower quality than the visionOS audio-only formats, so
+         * it is used only as the last-resort tokenless fallback.
+         */
+        val IOS_PRODUCER = YouTubeClient(
+            clientName = "IOS_PRODUCER",
+            clientVersion = "0.10",
+            clientId = "92",
+            userAgent = "com.google.ios.youtubeproducer/0.10 (iPhone16,2; U; CPU iOS 18_6_2 like Mac OS X;)",
+            osName = "iPhone",
+            osVersion = "18.6.2.22G100",
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+            friendlyName = "iOS Producer progressive",
         )
 
         /**

@@ -48,6 +48,13 @@ class InnerTube {
         hl = Locale.getDefault().toLanguageTag()
     )
     var visitorData: String? = null
+        set(value) {
+            // Join line-wrapped values and reject anything that cannot be a safe
+            // header/token value (matching upstream sanitizeVisitorData).
+            field = value
+                ?.filterNot(Char::isWhitespace)
+                ?.takeIf { candidate -> candidate.isNotEmpty() && candidate.all { it in '!'..'~' } }
+        }
     var dataSyncId: String? = null
     var cookie: String? = null
         set(value) {
@@ -147,21 +154,27 @@ class InnerTube {
         }
     }
 
-    private fun HttpRequestBuilder.ytClient(client: YouTubeClient, setLogin: Boolean = false) {
+    private fun HttpRequestBuilder.ytClient(
+        client: YouTubeClient,
+        setLogin: Boolean = false,
+        useClientOrigin: Boolean = false,
+    ) {
+        val origin = if (useClientOrigin) client.origin else YouTubeClient.ORIGIN_YOUTUBE_MUSIC
+        val referer = if (useClientOrigin) client.referer else YouTubeClient.REFERER_YOUTUBE_MUSIC
         contentType(ContentType.Application.Json)
         headers {
             append("X-Goog-Api-Format-Version", "1")
             append("X-YouTube-Client-Name", client.clientId /* Not a typo. The Client-Name header does contain the client id. */)
             append("X-YouTube-Client-Version", client.clientVersion)
-            append("X-Origin", YouTubeClient.ORIGIN_YOUTUBE_MUSIC)
-            append("Referer", YouTubeClient.REFERER_YOUTUBE_MUSIC)
+            append("X-Origin", origin)
+            append("Referer", referer)
             visitorData?.let { append("X-Goog-Visitor-Id", it) }
             if (setLogin && client.loginSupported) {
                 cookie?.let { cookie ->
                     append("cookie", cookie)
                     if ("SAPISID" !in cookieMap) return@let
                     val currentTime = System.currentTimeMillis() / 1000
-                    val sapisidHash = sha1("$currentTime ${cookieMap["SAPISID"]} ${YouTubeClient.ORIGIN_YOUTUBE_MUSIC}")
+                    val sapisidHash = sha1("$currentTime ${cookieMap["SAPISID"]} $origin")
                     append("Authorization", "SAPISIDHASH ${currentTime}_${sapisidHash}")
                 }
             }
@@ -226,8 +239,8 @@ class InnerTube {
         signatureTimestamp: Int?,
         poToken: String? = null,
     ) = withRetry {
-        httpClient.post("player") {
-            ytClient(client, setLogin = true)
+        httpClient.post(client.playerApiUrl) {
+            ytClient(client, setLogin = true, useClientOrigin = true)
             setBody(
                 PlayerBody(
                     context = client.toContext(locale, visitorData, dataSyncId).let {
@@ -251,6 +264,7 @@ class InnerTube {
                     serviceIntegrityDimensions = if (client.useWebPoTokens && poToken != null) {
                         PlayerBody.ServiceIntegrityDimensions(poToken)
                     } else null,
+                    videoCheckOk = true.takeUnless { client.useMusicPlayerEndpoint },
                 )
             )
         }
@@ -391,7 +405,12 @@ class InnerTube {
         }
     }
 
-    suspend fun getSwJsData() = withRetry { httpClient.get("https://music.youtube.com/sw.js_data") }
+    suspend fun getSwJsData() = withRetry {
+        httpClient.get("https://music.youtube.com/sw.js_data") {
+            header("User-Agent", YouTubeClient.USER_AGENT_WEB)
+            header("Accept", "application/json,text/plain,*/*")
+        }
+    }
 
     suspend fun accountMenu(client: YouTubeClient) = withRetry {
         httpClient.post("account/account_menu") {

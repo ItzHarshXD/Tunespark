@@ -12,6 +12,7 @@ data class PlayerBody(
     val serviceIntegrityDimensions: ServiceIntegrityDimensions? = null,
     val contentCheckOk: Boolean = true,
     val racyCheckOk: Boolean = true,
+    val videoCheckOk: Boolean? = null,
 ) {
     @Serializable
     data class PlaybackContext(

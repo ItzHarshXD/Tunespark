@@ -25,17 +25,21 @@ object StreamUrlResolver {
     // YouTube may block or omit stream URLs for some client profiles. Try several
     // InnerTube clients and use the first playable audio stream we can resolve.
     //
-    // Order matters: VISIONOS (and its variants) is exempt from YouTube's GVS
-    // proof-of-origin requirement and returns direct URLs that serve the whole
-    // track. ANDROID_VR and IOS have required that token since August 2026 —
-    // their URLs only serve roughly the first ~1 MB and then answer HTTP 403,
-    // which used to reach ExoPlayer and surface as "Playback error, skipping
-    // song...". Keep the token-exempt visionOS clients first and the older
-    // clients only as fallbacks.
+    // Order matters: tokenless VISIONOS 0.1 is the current upstream
+    // (Metrolist / InnerTubeX) audio fallback and is exempt from YouTube's GVS
+    // proof-of-origin requirement, so its direct URLs serve the whole track.
+    // VISIONOS 1.02 and its variants stay behind it as alternates, followed by
+    // IOS_PRODUCER, the tokenless progressive (itag 18) last resort. ANDROID_VR
+    // and IOS have required GVS since August 2026 — their URLs only serve
+    // roughly the first ~1 MB and then answer HTTP 403, which used to reach
+    // ExoPlayer and surface as "Playback error, skipping song...". Keep the
+    // token-exempt clients first and the older clients only as fallbacks.
     internal val clients = listOf(
+        YouTubeClient.VISIONOS_0_1,
         YouTubeClient.VISIONOS,
         YouTubeClient.VISIONOS_APP,
         YouTubeClient.VISIONOS_1_04,
+        YouTubeClient.IOS_PRODUCER,
         YouTubeClient.TVHTML5_SIMPLY_EMBEDDED_PLAYER,
         YouTubeClient.TVHTML5,
         YouTubeClient.ANDROID_VR_1_43_32,
@@ -50,23 +54,63 @@ object StreamUrlResolver {
     private val visitorDataMutex = Mutex()
 
     /**
+     * Joins line-wrapped visitor data and rejects values that cannot safely be
+     * sent as an HTTP header or put in the player context. Mirrors upstream
+     * InnerTubeX's `sanitizeVisitorData`.
+     */
+    internal fun sanitizeVisitorData(value: String?): String? =
+        value
+            ?.filterNot(Char::isWhitespace)
+            ?.takeIf { candidate -> candidate.isNotEmpty() && candidate.all { it in '!'..'~' } }
+
+    private suspend fun fetchVisitorData(): String? =
+        sanitizeVisitorData(
+            runCatching { YouTube.visitorData().getOrNull() }.getOrNull()
+        )
+
+    private suspend fun updateVisitorData(value: String?) {
+        val sanitized = sanitizeVisitorData(value) ?: return
+        visitorDataMutex.withLock {
+            if (YouTube.visitorData != sanitized) {
+                YouTube.visitorData = sanitized
+            }
+        }
+    }
+
+    /**
      * visionOS stream requests need a visitor identity to clear YouTube's bot
      * check. The app never populated `YouTube.visitorData` eagerly, so make
-     * sure one exists before the first player call. Fetch at most once per
-     * process; failures are harmless and let the client loop continue.
+     * sure one exists before the first player call. Failures are harmless and
+     * let the client loop continue; the player response itself also carries a
+     * visitor identity that the loop can adopt and retry with.
      */
     private suspend fun ensureVisitorData() {
         if (!YouTube.visitorData.isNullOrBlank()) return
         visitorDataMutex.withLock {
             if (!YouTube.visitorData.isNullOrBlank()) return
-            val fetched = runCatching { YouTube.visitorData().getOrNull() }
-                .getOrNull()
-                ?.trim()
-                .orEmpty()
-            if (fetched.isNotBlank()) {
-                YouTube.visitorData = fetched
-            }
+            val fetched = fetchVisitorData() ?: return
+            YouTube.visitorData = fetched
         }
+    }
+
+    /**
+     * Forces a new `sw.js_data` fetch, used when a player call rejects the
+     * current visitor identity as a bot check. Returns the new value or null
+     * when fetching failed.
+     */
+    private suspend fun refreshVisitorData(): String? {
+        val fetched = fetchVisitorData() ?: return null
+        visitorDataMutex.withLock {
+            YouTube.visitorData = fetched
+        }
+        return fetched
+    }
+
+    private fun indicatesVisitorRejection(status: String, reason: String?): Boolean {
+        if (status == "LOGIN_REQUIRED") return true
+        if (status != "UNPLAYABLE") return false
+        val message = reason?.lowercase().orEmpty()
+        return "bot" in message || "sign in" in message
     }
 
     /**
@@ -122,18 +166,30 @@ object StreamUrlResolver {
 
         var resolved: ResolvedStream? = null
         for (client in clients) {
+            if (resolved != null) break
             try {
-                val result = YouTube.player(videoId = videoId, client = client)
-                if (result.isSuccess) {
+                var attempts = 0
+                while (attempts < 2 && resolved == null) {
+                    val visitorBefore = YouTube.visitorData
+                    val result = YouTube.player(videoId = videoId, client = client)
                     val response = result.getOrNull()
-                    val status = response?.playabilityStatus?.status
+                    if (response == null) {
+                        result.exceptionOrNull()?.printStackTrace()
+                        break
+                    }
+
+                    val status = response.playabilityStatus.status
+                    val responseVisitor = sanitizeVisitorData(response.responseContext.visitorData)
 
                     if (status == "OK") {
+                        if (responseVisitor != null) updateVisitorData(responseVisitor)
+
                         val formats = (response.streamingData?.adaptiveFormats ?: emptyList()) +
                                 (response.streamingData?.formats ?: emptyList())
 
                         // Prefer genuine audio-only formats, but accept any direct
-                        // URL as a last resort so playback survives client changes.
+                        // URL as a last resort so playback survives client changes
+                        // (e.g. IOS_PRODUCER's progressive itag 18 muxed stream).
                         val audioFormats = formats.filter { it.isAudio && !it.url.isNullOrBlank() }
                         val candidates = audioFormats.ifEmpty {
                             formats.filter { !it.url.isNullOrBlank() }
@@ -159,9 +215,28 @@ object StreamUrlResolver {
                             if (trackingUrl != null) {
                                 playbackTrackingCache[videoId] = trackingUrl
                             }
-                            break
+                        }
+                        break
+                    }
+
+                    // A rejected/stale visitor produces UNPLAYABLE or LOGIN_REQUIRED
+                    // together with a fresh visitor in responseContext (or none when
+                    // the session needs a new sw.js_data fetch). Adopt it and retry
+                    // this client once before falling through to the next one.
+                    if (attempts == 0) {
+                        val refreshed = when {
+                            responseVisitor != null && responseVisitor != visitorBefore -> responseVisitor
+                            indicatesVisitorRejection(status, response.playabilityStatus.reason) ->
+                                refreshVisitorData()
+                            else -> null
+                        }
+                        if (refreshed != null && refreshed != visitorBefore) {
+                            updateVisitorData(refreshed)
+                            attempts++
+                            continue
                         }
                     }
+                    break
                 }
             } catch (e: Exception) {
                 e.printStackTrace()

@@ -75,6 +75,9 @@ import io.ktor.client.statement.bodyAsText
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -3054,16 +3057,31 @@ object YouTube {
 
     suspend fun visitorData(): Result<String> =
         runCatching {
-            Json
-                .parseToJsonElement(innerTube.getSwJsData().bodyAsText().substring(5))
+            val body = innerTube.getSwJsData().bodyAsText()
+            val payload = body.substringAfter('\n', body).trimStart()
+            val configArray = Json
+                .parseToJsonElement(payload)
                 .jsonArray[0]
                 .jsonArray[2]
                 .jsonArray
-                .first {
-                    (it as? JsonPrimitive)?.contentOrNull?.let { candidate ->
-                        VISITOR_DATA_REGEX.containsMatchIn(candidate)
-                    } ?: false
-                }.jsonPrimitive.content
+            configArray.firstNotNullOfOrNull(::findVisitorData)
+                ?: error("No visitorData in sw.js_data")
+        }
+
+    private fun findVisitorData(element: JsonElement): String? =
+        when (element) {
+            is JsonPrimitive -> {
+                if (!element.isString) {
+                    null
+                } else {
+                    val candidate = element.content
+                        .filterNot(Char::isWhitespace)
+                        .takeIf { value -> value.isNotEmpty() && value.all { it in '!'..'~' } }
+                    candidate?.takeIf { VISITOR_DATA_REGEX.containsMatchIn(it) }
+                }
+            }
+            is JsonArray -> element.firstNotNullOfOrNull(::findVisitorData)
+            is JsonObject -> element.values.firstNotNullOfOrNull(::findVisitorData)
         }
 
     suspend fun accountInfo(): Result<AccountInfo> =

@@ -18,6 +18,7 @@ data class Context(
         val deviceMake: String? = null,
         val deviceModel: String? = null,
         val androidSdkVersion: String? = null,
+        val platform: String? = null,
         val gl: String,
         val hl: String,
         val visitorData: String?,
