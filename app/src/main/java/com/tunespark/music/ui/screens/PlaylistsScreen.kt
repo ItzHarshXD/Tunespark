@@ -44,11 +44,13 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -343,6 +345,7 @@ fun PlaylistsScreen(
     initialArtistThumbnail: String? = null,
     initialArtistNavRequest: Int = 0,
     onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
+    onAddPlaylistToQueue: (String, List<SongItem>) -> Unit = { _, _ -> },
     onPlaySong: ((SongItem) -> Unit)? = null,
     onSongLongPress: (SongItem) -> Unit = {},
     // Invoked instead of onSongLongPress for songs inside a playlist the user owns;
@@ -2708,6 +2711,92 @@ fun PlaylistsScreen(
                                                         )
                                                     }
 
+                                                    // Rename — only for real playlists the user owns
+                                                    // (never Liked, Downloads, albums, or artist views).
+                                                    if (canRenamePlaylist) {
+                                                        DropdownMenuItem(
+                                                            text = { Text("Rename", color = textColor) },
+                                                            leadingIcon = {
+                                                                Icon(
+                                                                    Icons.Default.Edit,
+                                                                    contentDescription = "Rename playlist",
+                                                                    tint = textColor
+                                                                )
+                                                            },
+                                                            onClick = {
+                                                                playSoundAndHaptic()
+                                                                menuExpanded = false
+                                                                renameDraft = activePlaylistName
+                                                                showRenameDialog = true
+                                                            }
+                                                        )
+                                                    }
+
+                                                    // Share — public YouTube playlists share a link; local,
+                                                    // Liked, and generated views share their song list as text.
+                                                    DropdownMenuItem(
+                                                        text = { Text("Share", color = textColor) },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                Icons.Default.Share,
+                                                                contentDescription = "Share playlist",
+                                                                tint = textColor
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            playSoundAndHaptic()
+                                                            menuExpanded = false
+                                                            val name = activePlaylistName.ifBlank { "Playlist" }
+                                                            val pid = activePlaylistId
+                                                            val isLocalPlaylist = activePlaylistIsLocal ||
+                                                                (pid != null && LocalPlaylistManager.isLocalPlaylistId(pid))
+                                                            val canShareLink = pid != null &&
+                                                                !isLocalPlaylist &&
+                                                                !isLikedPlaylist &&
+                                                                activePlaylistRawItem !is ArtistItem
+                                                            val shareText = if (canShareLink) {
+                                                                "$name\nhttps://music.youtube.com/playlist?list=$pid"
+                                                            } else {
+                                                                buildString {
+                                                                    append(name)
+                                                                    sortedSongs.forEach { song ->
+                                                                        append("\n• ")
+                                                                        append(song.title)
+                                                                        val artists = song.artists.joinToString(", ") { it.name }
+                                                                        if (artists.isNotBlank()) append(" - $artists")
+                                                                    }
+                                                                }
+                                                            }
+                                                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                                type = "text/plain"
+                                                                putExtra(Intent.EXTRA_SUBJECT, name)
+                                                                putExtra(Intent.EXTRA_TEXT, shareText)
+                                                            }
+                                                            context.startActivity(
+                                                                Intent.createChooser(sendIntent, "Share playlist")
+                                                            )
+                                                        }
+                                                    )
+
+                                                    // Add to queue — appends every playable song in the
+                                                    // playlist to the current queue.
+                                                    DropdownMenuItem(
+                                                        text = { Text("Add to queue", color = textColor) },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                Icons.Default.QueueMusic,
+                                                                contentDescription = "Add playlist to queue",
+                                                                tint = textColor
+                                                            )
+                                                        },
+                                                        enabled = playableSongs.isNotEmpty(),
+                                                        onClick = {
+                                                            playSoundAndHaptic()
+                                                            menuExpanded = false
+                                                            onAddPlaylistToQueue(activePlaylistName, playableSongs)
+                                                        }
+                                                    )
+
                                                     // Download every song in this playlist to the device.
                                                     // The generated Downloads playlist is already local,
                                                     // so it never offers this action.
@@ -3673,47 +3762,47 @@ private fun AuthorDetailContent(
                             }
                         }
 
-                        item(key = "artists_header") {
-                            Text(
-                                text = "Artists",
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = textColor,
-                                modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
-                            )
-                        }
-
-                        if (artists.isEmpty()) {
-                            item(key = "artists_empty") {
+                        // Subscribed artists are only available on the signed-in
+                        // user's own profile; other authors simply skip this section.
+                        if (isSelf || artists.isNotEmpty()) {
+                            item(key = "artists_header") {
                                 Text(
-                                    text = if (isSelf) {
-                                        "No subscribed artists yet."
-                                    } else {
-                                        "Subscribed artists aren't shown publicly on YouTube Music."
-                                    },
-                                    color = Color.Gray,
-                                    fontSize = 13.sp,
-                                    modifier = Modifier.padding(bottom = 20.dp)
+                                    text = "Artists",
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textColor,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
                                 )
                             }
-                        } else {
-                            items(artists.chunked(3)) { rowItems ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    rowItems.forEach { item ->
-                                        AuthorArtistCard(
-                                            item = item,
-                                            textColor = textColor,
-                                            onClick = { onArtistClick(item) },
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                    repeat(3 - rowItems.size) {
-                                        Spacer(modifier = Modifier.weight(1f))
+
+                            if (artists.isEmpty()) {
+                                item(key = "artists_empty") {
+                                    Text(
+                                        text = "No subscribed artists yet.",
+                                        color = Color.Gray,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(bottom = 20.dp)
+                                    )
+                                }
+                            } else {
+                                items(artists.chunked(3)) { rowItems ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        rowItems.forEach { item ->
+                                            AuthorArtistCard(
+                                                item = item,
+                                                textColor = textColor,
+                                                onClick = { onArtistClick(item) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        repeat(3 - rowItems.size) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
                                     }
                                 }
                             }

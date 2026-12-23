@@ -1851,6 +1851,28 @@ fun MainPlayerScreen(
         }
     }
 
+    // Add playlist to queue: appends every song of the playlist to the queue,
+    // or starts playing the playlist when the queue is currently empty.
+    val onQuickActionAddPlaylistToQueue: (String, List<SongItem>) -> Unit = { playlistName, songs ->
+        quickActionSong = null
+        if (songs.isEmpty()) {
+            Toast.makeText(context, "No songs to add to queue", Toast.LENGTH_SHORT).show()
+        } else if (exoPlayer.mediaItemCount == 0) {
+            PlaybackService.isPlaylistMode = true
+            songs.forEach { song ->
+                exoPlayer.addMediaItem(buildQueueMediaItem(song, uniqueQueueMediaId(song.id)))
+            }
+            exoPlayer.prepare()
+            exoPlayer.play()
+            Toast.makeText(context, "Playing $playlistName", Toast.LENGTH_SHORT).show()
+        } else {
+            songs.forEach { song ->
+                exoPlayer.addMediaItem(buildQueueMediaItem(song, uniqueQueueMediaId(song.id)))
+            }
+            Toast.makeText(context, "Added ${songs.size} songs to queue", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // Share song: native Android share sheet with the YouTube Music track link.
     val onQuickActionShare: (SongItem) -> Unit = { song ->
         quickActionSong = null
@@ -2360,6 +2382,7 @@ fun MainPlayerScreen(
                                     playPlaylist(name, songs, startIndex)
                                     openFullPlayer()
                                 },
+                                onAddPlaylistToQueue = onQuickActionAddPlaylistToQueue,
                                 onPlaySong = { song ->
                                     playSong(song)
                                     openFullPlayer()
@@ -2497,6 +2520,7 @@ fun MainPlayerScreen(
                         playPlaylist(name, songs, startIndex)
                         openFullPlayer()
                     },
+                    onAddPlaylistToQueue = onQuickActionAddPlaylistToQueue,
                     onPlaySong = { song ->
                         playSong(song)
                         openFullPlayer()
