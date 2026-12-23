@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.PlayArrow
@@ -106,6 +107,7 @@ data class LibraryGridItem(
 enum class PlaylistsViewMode {
     LIBRARY_GRID,
     PLAYLIST_DETAIL,
+    AUTHOR_DETAIL,
     ARTIST_DETAIL,
     ARTIST_ALL_SONGS
 }
@@ -132,6 +134,196 @@ private fun String.toHighResArtistThumbnail(): String {
         }
         else -> this
     }
+}
+
+/** Converts a local on-device playlist into the grid model used by the author page. */
+private fun LocalPlaylistManager.LocalPlaylist.toGridItem(
+    accountInfo: AccountInfo?,
+): LibraryGridItem = LibraryGridItem(
+    id = id,
+    title = name,
+    subtitle = songCountText,
+    thumbnailUrl = thumbnail,
+    rawItem = null,
+    authorName = accountInfo?.name?.takeIf { it.isNotBlank() } ?: "You",
+    authorAvatarUrl = accountInfo?.thumbnailUrl,
+    isArtist = false,
+    isLocal = true
+)
+
+/**
+ * Fetches the signed-in user's YouTube Music playlists from the library.
+ * Extracted from the Library grid loader so the author/"Profile" page can reuse
+ * exactly the same parsing and avatar fallbacks.
+ */
+private suspend fun fetchLibraryPlaylists(
+    context: Context,
+    accountInfo: AccountInfo?,
+): List<LibraryGridItem> {
+    val list = mutableListOf<LibraryGridItem>()
+    try {
+        val playlistsResult = YouTube.library("FEmusic_liked_playlists")
+        if (playlistsResult.isSuccess) {
+            playlistsResult.getOrNull()?.items?.forEach { ytItem ->
+                if (ytItem is PlaylistItem) {
+                    val titleLower = ytItem.title.lowercase()
+                    if (titleLower != "liked music" && titleLower != "episodes for later") {
+                        val isOwned = ytItem.isEditable ||
+                            (accountInfo?.name != null && ytItem.author?.name == accountInfo.name)
+                        list.add(
+                            LibraryGridItem(
+                                id = ytItem.id,
+                                title = ytItem.title,
+                                subtitle = ytItem.songCountText ?: "Songs",
+                                thumbnailUrl = ytItem.thumbnail,
+                                rawItem = ytItem,
+                                authorName = if (isOwned) {
+                                    accountInfo?.name ?: ytItem.author?.name
+                                } else {
+                                    ytItem.author?.name
+                                },
+                                authorAvatarUrl = if (isOwned) {
+                                    accountInfo?.thumbnailUrl ?: ytItem.authorAvatarUrl
+                                } else {
+                                    ytItem.authorAvatarUrl
+                                },
+                                isArtist = false
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+    return list
+}
+
+/**
+ * Fetches the signed-in user's subscribed / library artists. Shared by the
+ * Library grid and the author/"Profile" page.
+ */
+private suspend fun fetchSubscribedArtists(): List<LibraryGridItem> {
+    val list = mutableListOf<LibraryGridItem>()
+    val seenArtistIds = mutableSetOf<String>()
+
+    fun addArtist(id: String, title: String, thumb: String?, raw: ArtistItem?) {
+        if (id.isNotBlank() && title.isNotBlank() && seenArtistIds.add(id)) {
+            val highResThumb = thumb?.toHighResArtistThumbnail()
+            list.add(
+                LibraryGridItem(
+                    id = id,
+                    title = title,
+                    subtitle = "Artist",
+                    thumbnailUrl = highResThumb,
+                    rawItem = raw ?: ArtistItem(
+                        id = id,
+                        title = title,
+                        thumbnail = highResThumb,
+                        shuffleEndpoint = null,
+                        radioEndpoint = null
+                    ),
+                    isArtist = true
+                )
+            )
+        }
+    }
+
+    // 1. Try YouTube.library("FEmusic_library_detail_artists")
+    try {
+        val artistsResult = YouTube.library("FEmusic_library_detail_artists")
+        if (artistsResult.isSuccess) {
+            artistsResult.getOrNull()?.items?.forEach { ytItem ->
+                if (ytItem is ArtistItem) {
+                    addArtist(ytItem.id, ytItem.title, ytItem.thumbnail, ytItem)
+                }
+            }
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+
+    // 2. Parse directly via InnerTube.browse to catch all renderers
+    try {
+        val innerTube = com.metrolist.innertube.InnerTube().apply {
+            cookie = com.metrolist.innertube.YouTube.cookie
+        }
+        val response = innerTube.browse(
+            client = com.metrolist.innertube.models.YouTubeClient.WEB_REMIX,
+            browseId = "FEmusic_library_detail_artists",
+            setLogin = true
+        ).body<com.metrolist.innertube.models.response.BrowseResponse>()
+
+        val sectionContents = response.contents?.singleColumnBrowseResultsRenderer?.tabs?.firstOrNull()?.tabRenderer?.content?.sectionListRenderer?.contents
+            ?: response.contents?.sectionListRenderer?.contents
+            ?: response.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer?.contents
+            ?: response.continuationContents?.sectionListContinuation?.contents
+
+        sectionContents?.forEach { content ->
+            content.gridRenderer?.items?.forEach { gridItem ->
+                val renderer = gridItem.musicTwoRowItemRenderer
+                if (renderer != null) {
+                    val isArtist = renderer.isArtist || renderer.isUserChannel ||
+                        renderer.navigationEndpoint.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType == "MUSIC_PAGE_TYPE_ARTIST" ||
+                        renderer.navigationEndpoint.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType == "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" ||
+                        renderer.navigationEndpoint.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL"
+
+                    if (isArtist) {
+                        val bId = renderer.navigationEndpoint.browseEndpoint?.browseId
+                        val title = renderer.title.runs?.lastOrNull()?.text ?: renderer.title.runs?.firstOrNull()?.text ?: ""
+                        val thumb = renderer.thumbnailRenderer.musicThumbnailRenderer?.getThumbnailUrl()
+                        if (bId != null && title.isNotEmpty()) {
+                            addArtist(bId, title, thumb, null)
+                        }
+                    }
+                }
+            }
+
+            content.musicShelfRenderer?.contents?.forEach { shelfContent ->
+                val renderer = shelfContent.musicResponsiveListItemRenderer
+                if (renderer != null) {
+                    val pageType = renderer.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
+                        ?: renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()
+                            ?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
+
+                    val isArtist = renderer.isArtist || renderer.isUserChannel ||
+                        pageType == "MUSIC_PAGE_TYPE_ARTIST" || pageType == "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" || pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL"
+
+                    val bId = renderer.navigationEndpoint?.browseEndpoint?.browseId
+                        ?: renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()?.navigationEndpoint?.browseEndpoint?.browseId
+
+                    if (isArtist && bId != null) {
+                        val title = renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()?.text ?: ""
+                        val thumb = renderer.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
+                        if (title.isNotEmpty()) {
+                            addArtist(bId, title, thumb, null)
+                        }
+                    }
+                }
+            }
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+    }
+
+    // 3. Fallback: if still empty, try "FEmusic_library_corpus_artists"
+    if (list.isEmpty()) {
+        try {
+            val corpusResult = YouTube.library("FEmusic_library_corpus_artists")
+            if (corpusResult.isSuccess) {
+                corpusResult.getOrNull()?.items?.forEach { ytItem ->
+                    if (ytItem is ArtistItem) {
+                        addArtist(ytItem.id, ytItem.title, ytItem.thumbnail, ytItem)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    return list
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -225,6 +417,9 @@ fun PlaylistsScreen(
     var activePlaylistRawItem by remember { mutableStateOf(initialPlaylistRawItem) }
     var activePlaylistAuthorName by remember { mutableStateOf(initialPlaylistAuthorName) }
     var activePlaylistAuthorAvatarUrl by remember { mutableStateOf(initialPlaylistAuthorAvatarUrl) }
+    var activePlaylistAuthorId by remember {
+        mutableStateOf((initialPlaylistRawItem as? PlaylistItem)?.author?.id)
+    }
     // Whether the OPEN playlist's loaded page reported an editable (owned) header.
     // Null until a playlist page loads; authoritative once set (liked/albums never set it).
     var activePlaylistEditable by remember { mutableStateOf<Boolean?>(null) }
@@ -273,6 +468,22 @@ fun PlaylistsScreen(
     var artistAllSongs by remember { mutableStateOf<List<SongItem>>(emptyList()) }
     var isArtistAllSongsLoading by remember { mutableStateOf(false) }
 
+    // Author / user page state (opened by tapping "By <author>" in a playlist detail).
+    // `activeAuthorKey` is non-null while the page is on screen; it is independent
+    // from the artist/playlist state so the page can sit underneath a playlist or
+    // artist opened from it and be restored on Back.
+    var activeAuthorKey by remember { mutableStateOf<String?>(null) }
+    var activeAuthorId by remember { mutableStateOf<String?>(null) }
+    var activeAuthorName by remember { mutableStateOf("") }
+    var activeAuthorAvatarUrl by remember { mutableStateOf<String?>(null) }
+    var activeAuthorIsSelf by remember { mutableStateOf(false) }
+    var activeAuthorSubtitle by remember { mutableStateOf("User") }
+    var authorPlaylists by remember { mutableStateOf<List<LibraryGridItem>>(emptyList()) }
+    var authorArtists by remember { mutableStateOf<List<LibraryGridItem>>(emptyList()) }
+    var isAuthorLoading by remember { mutableStateOf(false) }
+    var authorLoadError by remember { mutableStateOf<String?>(null) }
+    val authorDetailListState = rememberLazyListState()
+
     // Opens a release (Album / Single / EP) card from an artist page's release shelf.
     // Flagging `activePlaylistOpenedFromArtist` makes the detail layer count as *deeper*
     // than the artist page, so it renders on top of it (and slides in from the right).
@@ -288,7 +499,8 @@ fun PlaylistsScreen(
         activePlaylistIsLocal = false
         activePlaylistRawItem = release
         activePlaylistAuthorName = activeArtistName
-        activePlaylistAuthorAvatarUrl = null
+        activePlaylistAuthorAvatarUrl = activeArtistThumbnail
+        activePlaylistAuthorId = activeArtistId
     }
 
     // Plays a release straight from its shelf card (album/single play badge) without
@@ -323,6 +535,107 @@ fun PlaylistsScreen(
             activePlaylistIsLocal = false
             activePlaylistOpenedFromArtist = false
             activePlaylistHeader = "Playlist View"
+            activePlaylistAuthorId = null
+        }
+    }
+
+    val closeArtistDetail: () -> Unit = {
+        activeArtistId = null
+        artistTopSongs = emptyList()
+        artistAllSongs = emptyList()
+        artistSections = emptyList()
+        isArtistAllSongsVisible = false
+        activeArtistSubscribers = null
+        activeArtistRawItem = null
+        activeArtistRadioEndpoint = null
+        activeArtistMoreEndpoint = null
+    }
+
+    val closeAuthorDetail: () -> Unit = {
+        activeAuthorKey = null
+        activeAuthorId = null
+        activeAuthorName = ""
+        activeAuthorAvatarUrl = null
+        activeAuthorIsSelf = false
+        activeAuthorSubtitle = "User"
+        authorPlaylists = emptyList()
+        authorArtists = emptyList()
+        isAuthorLoading = false
+        authorLoadError = null
+    }
+
+    // Opens the author's profile page. The page itself is loaded reactively from
+    // `activeAuthorKey`; for the signed-in user it shows all owned/local playlists
+    // and subscribed artists, and for public channels it shows their channel page.
+    val openAuthorDetail: (String, String?, String?, Boolean) -> Unit = { name, avatar, authorId, isSelf ->
+        when {
+            !isSelf && !NetworkStatus.isOnline(context) -> {
+                Toast.makeText(context, "Author pages need an internet connection", Toast.LENGTH_SHORT).show()
+            }
+            !isSelf && authorId.isNullOrBlank() -> {
+                Toast.makeText(context, "Couldn't open this author", Toast.LENGTH_SHORT).show()
+            }
+            else -> {
+                // The author page replaces the open playlist detail as the top-level page.
+                activePlaylistId = null
+                playlistSongs = emptyList()
+                activePlaylistIsLocal = false
+                activePlaylistOpenedFromArtist = false
+                activePlaylistHeader = "Playlist View"
+                activePlaylistAuthorId = null
+                closeArtistDetail()
+                isSearchActive = false
+                searchQuery = ""
+                activeAuthorId = authorId
+                activeAuthorName = name
+                activeAuthorAvatarUrl = avatar
+                activeAuthorIsSelf = isSelf
+                activeAuthorSubtitle = if (isSelf) "Profile" else "User"
+                authorPlaylists = emptyList()
+                authorArtists = emptyList()
+                isAuthorLoading = true
+                authorLoadError = null
+                activeAuthorKey = if (isSelf) "self" else "author:$authorId"
+            }
+        }
+    }
+
+    val openAuthorPlaylist: (LibraryGridItem) -> Unit = { item ->
+        playSoundAndHaptic()
+        activePlaylistHeader = "Playlist View"
+        activePlaylistOpenedFromArtist = false
+        activePlaylistId = item.id
+        activePlaylistName = item.title
+        activePlaylistThumbnail = item.thumbnailUrl
+        activePlaylistSongCountText = item.subtitle
+        activePlaylistIsLiked = item.isLiked
+        activePlaylistIsLocal = item.isLocal
+        activePlaylistEditable = null
+        activePlaylistRawItem = item.rawItem
+        activePlaylistAuthorName = item.authorName ?: activeAuthorName
+        activePlaylistAuthorAvatarUrl = item.authorAvatarUrl ?: activeAuthorAvatarUrl
+        activePlaylistAuthorId = (item.rawItem as? PlaylistItem)?.author?.id
+            ?: if (activeAuthorIsSelf) null else activeAuthorId
+    }
+
+    val openAuthorArtist: (LibraryGridItem) -> Unit = { item ->
+        if (!NetworkStatus.isOnline(context)) {
+            Toast.makeText(context, "Artist pages need an internet connection", Toast.LENGTH_SHORT).show()
+        } else {
+            playSoundAndHaptic()
+            activePlaylistId = null
+            playlistSongs = emptyList()
+            activePlaylistIsLocal = false
+            activePlaylistOpenedFromArtist = false
+            activePlaylistHeader = "Playlist View"
+            isArtistAllSongsVisible = false
+            activeArtistSubscribers = if (item.subtitle != "Artist") item.subtitle else null
+            activeArtistRawItem = item.rawItem as? ArtistItem
+            activeArtistRadioEndpoint = null
+            activeArtistMoreEndpoint = null
+            activeArtistThumbnail = item.thumbnailUrl?.toHighResArtistThumbnail()
+            activeArtistName = item.title
+            activeArtistId = item.id
         }
     }
 
@@ -336,10 +649,9 @@ fun PlaylistsScreen(
         } else if (activePlaylistId != null) {
             exitPlaylistDetail()
         } else if (activeArtistId != null) {
-            activeArtistId = null
-            artistTopSongs = emptyList()
-            artistAllSongs = emptyList()
-            artistSections = emptyList()
+            closeArtistDetail()
+        } else if (activeAuthorKey != null) {
+            closeAuthorDetail()
         } else {
             onNavigate(AppScreen.HOME)
         }
@@ -452,7 +764,8 @@ fun PlaylistsScreen(
                             activePlaylistIsLocal = true
                             activePlaylistRawItem = null
                             activePlaylistAuthorName = "You"
-                            activePlaylistAuthorAvatarUrl = null
+                            activePlaylistAuthorAvatarUrl = SessionManager.getCachedAccountInfo(context)?.thumbnailUrl
+                            activePlaylistAuthorId = null
                             activePlaylistEditable = null
                             playlistSongs = emptyList()
                             isCreatingPlaylist = false
@@ -478,6 +791,7 @@ fun PlaylistsScreen(
                             activePlaylistRawItem = null
                             activePlaylistAuthorName = accountInfo?.name
                             activePlaylistAuthorAvatarUrl = accountInfo?.thumbnailUrl
+                            activePlaylistAuthorId = null
                             activePlaylistEditable = null
                             playlistSongs = emptyList()
                             isCreatingPlaylist = false
@@ -503,18 +817,9 @@ fun PlaylistsScreen(
                 // On-device playlists are always available — signed in OR signed out.
                 // They are never synced to YouTube Music, but they persist across
                 // sign-in/sign-out so the library keeps its local lists.
+                val gridAccountInfo = SessionManager.getCachedAccountInfo(context)
                 val localPlaylists = LocalPlaylistManager.getPlaylists(context).map { local ->
-                    LibraryGridItem(
-                        id = local.id,
-                        title = local.name,
-                        subtitle = local.songCountText,
-                        thumbnailUrl = local.thumbnail,
-                        rawItem = null,
-                        authorName = "You",
-                        authorAvatarUrl = null,
-                        isArtist = false,
-                        isLocal = true
-                    )
+                    local.toGridItem(gridAccountInfo)
                 }
 
                 // Offline: rebuild the grid from the last-known account footprint.
@@ -554,150 +859,11 @@ fun PlaylistsScreen(
 
                 // Fetch playlists and subscribed artists concurrently (signed in only)
                 val playlistsDeferred = async {
-                    val list = mutableListOf<LibraryGridItem>()
-                    try {
-                        val playlistsResult = YouTube.library("FEmusic_liked_playlists")
-                        if (playlistsResult.isSuccess) {
-                            playlistsResult.getOrNull()?.items?.forEach { ytItem ->
-                                if (ytItem is PlaylistItem) {
-                                    val titleLower = ytItem.title.lowercase()
-                                    if (titleLower != "liked music" && titleLower != "episodes for later") {
-                                        list.add(
-                                            LibraryGridItem(
-                                                id = ytItem.id,
-                                                title = ytItem.title,
-                                                subtitle = ytItem.songCountText ?: "Songs",
-                                                thumbnailUrl = ytItem.thumbnail,
-                                                rawItem = ytItem,
-                                                authorName = ytItem.author?.name,
-                                                authorAvatarUrl = ytItem.authorAvatarUrl,
-                                                isArtist = false
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                    list
+                    fetchLibraryPlaylists(context, gridAccountInfo)
                 }
 
                 val artistsDeferred = async {
-                    val list = mutableListOf<LibraryGridItem>()
-                    val seenArtistIds = mutableSetOf<String>()
-
-                    fun addArtist(id: String, title: String, thumb: String?, raw: ArtistItem?) {
-                        if (id.isNotBlank() && title.isNotBlank() && seenArtistIds.add(id)) {
-                            val highResThumb = thumb?.toHighResArtistThumbnail()
-                            list.add(
-                                LibraryGridItem(
-                                    id = id,
-                                    title = title,
-                                    subtitle = "Artist",
-                                    thumbnailUrl = highResThumb,
-                                    rawItem = raw ?: ArtistItem(id = id, title = title, thumbnail = highResThumb, shuffleEndpoint = null, radioEndpoint = null),
-                                    isArtist = true
-                                )
-                            )
-                        }
-                    }
-
-                    // 1. Try YouTube.library("FEmusic_library_detail_artists")
-                    try {
-                        val artistsResult = YouTube.library("FEmusic_library_detail_artists")
-                        if (artistsResult.isSuccess) {
-                            artistsResult.getOrNull()?.items?.forEach { ytItem ->
-                                if (ytItem is ArtistItem) {
-                                    addArtist(ytItem.id, ytItem.title, ytItem.thumbnail, ytItem)
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-
-                    // 2. Parse directly via InnerTube.browse to catch all renderers
-                    try {
-                        val innerTube = com.metrolist.innertube.InnerTube().apply {
-                            cookie = com.metrolist.innertube.YouTube.cookie
-                        }
-                        val response = innerTube.browse(
-                            client = com.metrolist.innertube.models.YouTubeClient.WEB_REMIX,
-                            browseId = "FEmusic_library_detail_artists",
-                            setLogin = true
-                        ).body<com.metrolist.innertube.models.response.BrowseResponse>()
-
-                        val sectionContents = response.contents?.singleColumnBrowseResultsRenderer?.tabs?.firstOrNull()?.tabRenderer?.content?.sectionListRenderer?.contents
-                            ?: response.contents?.sectionListRenderer?.contents
-                            ?: response.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer?.contents
-                            ?: response.continuationContents?.sectionListContinuation?.contents
-
-                        sectionContents?.forEach { content ->
-                            content.gridRenderer?.items?.forEach { gridItem ->
-                                val renderer = gridItem.musicTwoRowItemRenderer
-                                if (renderer != null) {
-                                    val isArtist = renderer.isArtist || renderer.isUserChannel ||
-                                        renderer.navigationEndpoint.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType == "MUSIC_PAGE_TYPE_ARTIST" ||
-                                        renderer.navigationEndpoint.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType == "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" ||
-                                        renderer.navigationEndpoint.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL"
-
-                                    if (isArtist) {
-                                        val bId = renderer.navigationEndpoint.browseEndpoint?.browseId
-                                        val title = renderer.title.runs?.lastOrNull()?.text ?: renderer.title.runs?.firstOrNull()?.text ?: ""
-                                        val thumb = renderer.thumbnailRenderer.musicThumbnailRenderer?.getThumbnailUrl()
-                                        if (bId != null && title.isNotEmpty()) {
-                                            addArtist(bId, title, thumb, null)
-                                        }
-                                    }
-                                }
-                            }
-
-                            content.musicShelfRenderer?.contents?.forEach { shelfContent ->
-                                val renderer = shelfContent.musicResponsiveListItemRenderer
-                                if (renderer != null) {
-                                    val pageType = renderer.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
-                                        ?: renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()
-                                            ?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
-
-                                    val isArtist = renderer.isArtist || renderer.isUserChannel ||
-                                        pageType == "MUSIC_PAGE_TYPE_ARTIST" || pageType == "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" || pageType == "MUSIC_PAGE_TYPE_USER_CHANNEL"
-
-                                    val bId = renderer.navigationEndpoint?.browseEndpoint?.browseId
-                                        ?: renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()?.navigationEndpoint?.browseEndpoint?.browseId
-
-                                    if (isArtist && bId != null) {
-                                        val title = renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()?.text ?: ""
-                                        val thumb = renderer.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
-                                        if (title.isNotEmpty()) {
-                                            addArtist(bId, title, thumb, null)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-
-                    // 3. Fallback: if still empty, try "FEmusic_library_corpus_artists"
-                    if (list.isEmpty()) {
-                        try {
-                            val corpusResult = YouTube.library("FEmusic_library_corpus_artists")
-                            if (corpusResult.isSuccess) {
-                                corpusResult.getOrNull()?.items?.forEach { ytItem ->
-                                    if (ytItem is ArtistItem) {
-                                        addArtist(ytItem.id, ytItem.title, ytItem.thumbnail, ytItem)
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-
-                    list
+                    fetchSubscribedArtists()
                 }
 
                 val fetchedItems = mutableListOf<LibraryGridItem>()
@@ -791,6 +957,7 @@ fun PlaylistsScreen(
                 var tracks = emptyList<SongItem>()
                 val rawItem = activePlaylistRawItem
                 val online = NetworkStatus.isOnline(context)
+                val cachedAccount = SessionManager.getCachedAccountInfo(context)
                 // Only account-backed playlist tracklists are cached; local
                 // playlists and downloads already persist themselves.
                 var shouldCache = false
@@ -803,7 +970,8 @@ fun PlaylistsScreen(
                         activePlaylistSongCountText = DownloadManager.songCountText(context)
                         activePlaylistThumbnail = DownloadManager.firstThumbnail(context)
                         activePlaylistAuthorName = "You"
-                        activePlaylistAuthorAvatarUrl = null
+                        activePlaylistAuthorAvatarUrl = cachedAccount?.thumbnailUrl
+                        activePlaylistAuthorId = null
                         activePlaylistEditable = false
                         activePlaylistIsLocal = false
                     }
@@ -817,6 +985,13 @@ fun PlaylistsScreen(
                             activePlaylistSongCountText = list.songCountText
                             list.thumbnail?.let { activePlaylistThumbnail = it }
                         }
+                        if (activePlaylistAuthorName.isNullOrBlank() || activePlaylistAuthorName == "TuneSpark") {
+                            activePlaylistAuthorName = "You"
+                        }
+                        if (activePlaylistAuthorAvatarUrl.isNullOrBlank()) {
+                            activePlaylistAuthorAvatarUrl = cachedAccount?.thumbnailUrl
+                        }
+                        activePlaylistAuthorId = null
                     }
                 } else if (!online) {
                     // Offline: fall back to the last-known tracklist. Songs that
@@ -833,11 +1008,26 @@ fun PlaylistsScreen(
                             list.authorAvatarUrl?.let { activePlaylistAuthorAvatarUrl = it }
                             activePlaylistEditable = list.editable
                         }
+                        if (activePlaylistAuthorAvatarUrl.isNullOrBlank() && cachedAccount != null) {
+                            val name = activePlaylistAuthorName
+                            if (name == null || name == "You" || name == cachedAccount.name) {
+                                activePlaylistAuthorAvatarUrl = cachedAccount.thumbnailUrl
+                            }
+                        }
                     }
                 } else if (activePlaylistIsLiked || playlistId == "LM") {
                     val playlistResult = YouTube.playlist("LM")
                     if (playlistResult.isSuccess) {
-                        tracks = playlistResult.getOrNull()?.songs.orEmpty()
+                        val playlistPage = playlistResult.getOrNull()
+                        tracks = playlistPage?.songs.orEmpty()
+                        withContext(Dispatchers.Main) {
+                            activePlaylistAuthorName = cachedAccount?.name ?: activePlaylistAuthorName ?: "You"
+                            activePlaylistAuthorAvatarUrl = cachedAccount?.thumbnailUrl
+                                ?: playlistPage?.playlist?.authorAvatarUrl
+                                ?: activePlaylistAuthorAvatarUrl
+                            activePlaylistAuthorId = null
+                            activePlaylistEditable = false
+                        }
                         com.tunespark.music.LikedSongManager.setLikedSongs(context, tracks.map { it.id })
                         shouldCache = true
                     }
@@ -850,6 +1040,21 @@ fun PlaylistsScreen(
                             withContext(Dispatchers.Main) {
                                 if (playlistMeta.thumbnail != null) activePlaylistThumbnail = playlistMeta.thumbnail
                                 activePlaylistSongCountText = playlistMeta.songCountText ?: "${tracks.size} songs"
+                                playlistMeta.author?.name?.takeIf { it.isNotBlank() }?.let {
+                                    activePlaylistAuthorName = it
+                                }
+                                playlistMeta.author?.id?.takeIf { it.isNotBlank() }?.let {
+                                    activePlaylistAuthorId = it
+                                }
+                                playlistMeta.authorAvatarUrl?.takeIf { it.isNotBlank() }?.let {
+                                    activePlaylistAuthorAvatarUrl = it
+                                }
+                                if (activePlaylistAuthorAvatarUrl.isNullOrBlank() && cachedAccount != null) {
+                                    val name = activePlaylistAuthorName
+                                    if (name == null || name == "You" || name == cachedAccount.name) {
+                                        activePlaylistAuthorAvatarUrl = cachedAccount.thumbnailUrl
+                                    }
+                                }
                                 activePlaylistEditable = playlistMeta.isEditable
                             }
                         }
@@ -875,9 +1080,20 @@ fun PlaylistsScreen(
                             withContext(Dispatchers.Main) {
                                 if (playlistMeta.thumbnail != null) activePlaylistThumbnail = playlistMeta.thumbnail
                                 activePlaylistSongCountText = playlistMeta.songCountText ?: "${tracks.size} songs"
-                                if (activePlaylistAuthorName == null) {
-                                    activePlaylistAuthorName = playlistMeta.author?.name
-                                    activePlaylistAuthorAvatarUrl = playlistMeta.authorAvatarUrl
+                                playlistMeta.author?.name?.takeIf { it.isNotBlank() }?.let {
+                                    activePlaylistAuthorName = it
+                                }
+                                playlistMeta.author?.id?.takeIf { it.isNotBlank() }?.let {
+                                    activePlaylistAuthorId = it
+                                }
+                                playlistMeta.authorAvatarUrl?.takeIf { it.isNotBlank() }?.let {
+                                    activePlaylistAuthorAvatarUrl = it
+                                }
+                                if (activePlaylistAuthorAvatarUrl.isNullOrBlank() && cachedAccount != null) {
+                                    val name = activePlaylistAuthorName
+                                    if (name == null || name == "You" || name == cachedAccount.name) {
+                                        activePlaylistAuthorAvatarUrl = cachedAccount.thumbnailUrl
+                                    }
                                 }
                                 activePlaylistEditable = playlistMeta.isEditable
                             }
@@ -1072,6 +1288,261 @@ fun PlaylistsScreen(
     }
 
 
+    // Reset the author-page scroll only when a different author page opens.
+    LaunchedEffect(activeAuthorKey) {
+        if (activeAuthorKey != null) authorDetailListState.scrollToItem(0)
+    }
+
+    // Public author pages need live InnerTube data; the signed-in user's own
+    // profile page can still be built from local/cached library data offline.
+    LaunchedEffect(isOnline) {
+        if (!isOnline && activeAuthorKey != null && !activeAuthorIsSelf) {
+            closeAuthorDetail()
+            Toast.makeText(context, "Author pages need an internet connection", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(activeAuthorKey, playlistsRefreshTrigger, isOnline) {
+        val authorKey = activeAuthorKey ?: return@LaunchedEffect
+        val isSelfPage = activeAuthorIsSelf
+        val authorBrowseId = activeAuthorId
+        val signedIn = isUserSignedIn
+        isAuthorLoading = true
+        authorLoadError = null
+
+        coroutineScope.launch(Dispatchers.IO) {
+            val accountInfo = SessionManager.getCachedAccountInfo(context)
+            try {
+                if (isSelfPage) {
+                    val localPlaylists = LocalPlaylistManager.getPlaylists(context)
+                        .map { it.toGridItem(accountInfo) }
+                    val online = NetworkStatus.isOnline(context)
+
+                    if (online) {
+                        val playlistsDeferred = async { fetchLibraryPlaylists(context, accountInfo) }
+                        val artistsDeferred = async { fetchSubscribedArtists() }
+                        val accountPlaylists = playlistsDeferred.await()
+                        val artists = artistsDeferred.await()
+                        val downloads = LibraryGridItem(
+                            id = DownloadManager.DOWNLOADS_PLAYLIST_ID,
+                            title = "Downloads",
+                            subtitle = DownloadManager.songCountText(context),
+                            thumbnailUrl = DownloadManager.firstThumbnail(context),
+                            authorName = accountInfo?.name?.takeIf { it.isNotBlank() } ?: "You",
+                            authorAvatarUrl = accountInfo?.thumbnailUrl,
+                            isArtist = false
+                        )
+                        val liked = LibraryGridItem(
+                            id = "LM",
+                            title = "Liked",
+                            subtitle = "Your liked songs",
+                            isLiked = true,
+                            isArtist = false,
+                            authorName = accountInfo?.name?.takeIf { it.isNotBlank() } ?: "You",
+                            authorAvatarUrl = accountInfo?.thumbnailUrl
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (activeAuthorKey == authorKey) {
+                                activeAuthorName = accountInfo?.name?.takeIf { it.isNotBlank() }
+                                    ?: activeAuthorName.ifBlank { "You" }
+                                activeAuthorAvatarUrl = accountInfo?.thumbnailUrl
+                                    ?: activeAuthorAvatarUrl
+                                activeAuthorSubtitle = "Profile"
+                                authorPlaylists = buildList {
+                                    add(downloads)
+                                    if (signedIn) add(liked)
+                                    addAll(localPlaylists)
+                                    addAll(accountPlaylists)
+                                }
+                                authorArtists = artists
+                                isAuthorLoading = false
+                            }
+                        }
+                    } else {
+                        val cached = LibraryCache.loadGrid(context)
+                        val cachedPlaylists = cached
+                            .filterNot { it.isArtist }
+                            .map { item ->
+                                val isOwn = item.isLiked || item.authorName == null ||
+                                    item.authorName == accountInfo?.name || item.authorName == "You"
+                                LibraryGridItem(
+                                    id = item.id,
+                                    title = item.title,
+                                    subtitle = item.subtitle,
+                                    thumbnailUrl = item.thumbnailUrl,
+                                    isLiked = item.isLiked,
+                                    rawItem = null,
+                                    authorName = if (isOwn) {
+                                        accountInfo?.name?.takeIf { it.isNotBlank() } ?: "You"
+                                    } else {
+                                        item.authorName
+                                    },
+                                    authorAvatarUrl = if (isOwn) {
+                                        accountInfo?.thumbnailUrl ?: item.authorAvatarUrl
+                                    } else {
+                                        item.authorAvatarUrl
+                                    },
+                                    isArtist = false
+                                )
+                            }
+                        val cachedArtists = cached
+                            .filter { it.isArtist }
+                            .map { item ->
+                                LibraryGridItem(
+                                    id = item.id,
+                                    title = item.title,
+                                    subtitle = item.subtitle,
+                                    thumbnailUrl = item.thumbnailUrl,
+                                    rawItem = ArtistItem(
+                                        id = item.id,
+                                        title = item.title,
+                                        thumbnail = item.thumbnailUrl,
+                                        shuffleEndpoint = null,
+                                        radioEndpoint = null
+                                    ),
+                                    isArtist = true
+                                )
+                            }
+                        withContext(Dispatchers.Main) {
+                            if (activeAuthorKey == authorKey) {
+                                activeAuthorName = accountInfo?.name?.takeIf { it.isNotBlank() }
+                                    ?: activeAuthorName.ifBlank { "You" }
+                                activeAuthorAvatarUrl = accountInfo?.thumbnailUrl
+                                    ?: activeAuthorAvatarUrl
+                                activeAuthorSubtitle = "Profile"
+                                val downloads = LibraryGridItem(
+                                    id = DownloadManager.DOWNLOADS_PLAYLIST_ID,
+                                    title = "Downloads",
+                                    subtitle = DownloadManager.songCountText(context),
+                                    thumbnailUrl = DownloadManager.firstThumbnail(context),
+                                    authorName = accountInfo?.name?.takeIf { it.isNotBlank() } ?: "You",
+                                    authorAvatarUrl = accountInfo?.thumbnailUrl,
+                                    isArtist = false
+                                )
+                                authorPlaylists = buildList {
+                                    add(downloads)
+                                    addAll(localPlaylists)
+                                    addAll(cachedPlaylists)
+                                }
+                                authorArtists = cachedArtists
+                                isAuthorLoading = false
+                            }
+                        }
+                    }
+                } else {
+                    val browseId = authorBrowseId
+                    if (browseId.isNullOrBlank()) {
+                        withContext(Dispatchers.Main) {
+                            if (activeAuthorKey == authorKey) {
+                                authorPlaylists = emptyList()
+                                authorArtists = emptyList()
+                                authorLoadError = "Couldn't open this author"
+                                isAuthorLoading = false
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val page = YouTube.artist(browseId).getOrNull()
+                    if (page == null) {
+                        withContext(Dispatchers.Main) {
+                            if (activeAuthorKey == authorKey) {
+                                authorPlaylists = emptyList()
+                                authorArtists = emptyList()
+                                authorLoadError = "Couldn't load this author's page"
+                                isAuthorLoading = false
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val authorTitle = page.artist.title
+                    val authorThumb = page.artist.thumbnail
+                    val playlists = mutableListOf<LibraryGridItem>()
+                    val artists = mutableListOf<LibraryGridItem>()
+                    val seenPlaylistIds = mutableSetOf<String>()
+                    val seenArtistIds = mutableSetOf<String>()
+
+                    page.sections.forEach { section ->
+                        section.items.forEach { item ->
+                            when (item) {
+                                is PlaylistItem -> {
+                                    if (item.id.isNotBlank() && seenPlaylistIds.add(item.id)) {
+                                        val enriched = item.copy(
+                                            author = item.author?.let { existing ->
+                                                existing.copy(
+                                                    name = authorTitle.ifBlank { existing.name },
+                                                    id = browseId
+                                                )
+                                            },
+                                            authorAvatarUrl = item.authorAvatarUrl ?: authorThumb
+                                        )
+                                        playlists.add(
+                                            LibraryGridItem(
+                                                id = item.id,
+                                                title = item.title,
+                                                subtitle = item.songCountText ?: "Playlist",
+                                                thumbnailUrl = item.thumbnail,
+                                                rawItem = enriched,
+                                                authorName = authorTitle.takeIf { it.isNotBlank() },
+                                                authorAvatarUrl = authorThumb,
+                                                isArtist = false
+                                            )
+                                        )
+                                    }
+                                }
+
+                                is ArtistItem -> {
+                                    if (item.id.isNotBlank() && item.id != browseId &&
+                                        seenArtistIds.add(item.id)
+                                    ) {
+                                        val highResThumb = item.thumbnail?.toHighResArtistThumbnail()
+                                        artists.add(
+                                            LibraryGridItem(
+                                                id = item.id,
+                                                title = item.title,
+                                                subtitle = "Artist",
+                                                thumbnailUrl = highResThumb,
+                                                rawItem = item.copy(thumbnail = highResThumb),
+                                                isArtist = true
+                                            )
+                                        )
+                                    }
+                                }
+
+                                else -> Unit
+                            }
+                        }
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        if (activeAuthorKey == authorKey) {
+                            if (authorTitle.isNotBlank()) activeAuthorName = authorTitle
+                            if (!authorThumb.isNullOrBlank()) {
+                                activeAuthorAvatarUrl = authorThumb.toHighResArtistThumbnail()
+                            }
+                            activeAuthorSubtitle = page.subscriberCountText
+                                ?.takeIf { it.isNotBlank() } ?: "User"
+                            authorPlaylists = playlists
+                            authorArtists = artists
+                            isAuthorLoading = false
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    if (activeAuthorKey == authorKey) {
+                        authorPlaylists = emptyList()
+                        authorArtists = emptyList()
+                        authorLoadError = "Couldn't load this author's page"
+                        isAuthorLoading = false
+                    }
+                }
+            }
+        }
+    }
+
     // Applies artist navigation requests raised while this screen is already
     // composed — e.g. the Quick Action sheet's "Go to artist" opened on top of
     // the live library overlay (initialArtistId alone only applies on mount).
@@ -1088,6 +1559,7 @@ fun PlaylistsScreen(
         activePlaylistHeader = "Playlist View"
         isSearchActive = false
         searchQuery = ""
+        closeAuthorDetail()
         activeArtistId = null
         artistTopSongs = emptyList()
         artistAllSongs = emptyList()
@@ -1110,12 +1582,14 @@ fun PlaylistsScreen(
     // Generated, non-editable Downloads playlist. It is derived from the live
     // DownloadManager state so it never needs to be stored in the grid cache.
     val gridItemsWithDownloads = remember(gridItems, downloadsVersion) {
+        val gridAccount = SessionManager.getCachedAccountInfo(context)
         val downloadsItem = LibraryGridItem(
             id = DownloadManager.DOWNLOADS_PLAYLIST_ID,
             title = "Downloads",
             subtitle = DownloadManager.songCountText(context),
             thumbnailUrl = DownloadManager.firstThumbnail(context),
             authorName = "You",
+            authorAvatarUrl = gridAccount?.thumbnailUrl,
             isArtist = false,
             isLocal = false
         )
@@ -1202,9 +1676,11 @@ fun PlaylistsScreen(
     val modeDepth: (PlaylistsViewMode) -> Int = { m ->
         when (m) {
             PlaylistsViewMode.LIBRARY_GRID -> 0
-            PlaylistsViewMode.PLAYLIST_DETAIL -> if (activePlaylistOpenedFromArtist) 2 else 1
-            PlaylistsViewMode.ARTIST_DETAIL -> 1
-            PlaylistsViewMode.ARTIST_ALL_SONGS -> 2
+            PlaylistsViewMode.AUTHOR_DETAIL -> 1
+            PlaylistsViewMode.PLAYLIST_DETAIL ->
+                if (activePlaylistOpenedFromArtist || activeAuthorKey != null) 2 else 1
+            PlaylistsViewMode.ARTIST_DETAIL -> if (activeAuthorKey != null) 2 else 1
+            PlaylistsViewMode.ARTIST_ALL_SONGS -> if (activeAuthorKey != null) 3 else 2
         }
     }
 
@@ -1214,6 +1690,7 @@ fun PlaylistsScreen(
         // otherwise the artist page keeps the foreground and the album opens "behind" it.
         activePlaylistId != null -> PlaylistsViewMode.PLAYLIST_DETAIL
         activeArtistId != null -> PlaylistsViewMode.ARTIST_DETAIL
+        activeAuthorKey != null -> PlaylistsViewMode.AUTHOR_DETAIL
         else -> PlaylistsViewMode.LIBRARY_GRID
     }
 
@@ -1677,6 +2154,28 @@ fun PlaylistsScreen(
                 }
             }
 
+            PlaylistsViewMode.AUTHOR_DETAIL -> {
+                AuthorDetailContent(
+                    authorName = activeAuthorName,
+                    authorSubtitle = activeAuthorSubtitle,
+                    avatarUrl = activeAuthorAvatarUrl,
+                    isSelf = activeAuthorIsSelf,
+                    playlists = authorPlaylists,
+                    artists = authorArtists,
+                    isLoading = isAuthorLoading,
+                    errorMessage = authorLoadError,
+                    listState = authorDetailListState,
+                    isRefreshing = isRefreshing,
+                    onRefresh = { handleRefresh() },
+                    onBack = {
+                        playSoundAndHaptic()
+                        closeAuthorDetail()
+                    },
+                    onPlaylistClick = openAuthorPlaylist,
+                    onArtistClick = openAuthorArtist
+                )
+            }
+
             PlaylistsViewMode.PLAYLIST_DETAIL -> {
                 // Ownership of the open playlist: drives the per-song "Remove song"
                 // quick action (owned playlists only — created in-app or the user's own).
@@ -1941,13 +2440,41 @@ fun PlaylistsScreen(
                                     }
 
                                     val accountInfo = remember(context) { SessionManager.getCachedAccountInfo(context) }
-                                    val authorName = if (activePlaylistIsLiked || activePlaylistId == "LM") accountInfo?.name ?: "You" else activePlaylistAuthorName ?: "TuneSpark"
-                                    val authorAvatarUrl = if (activePlaylistIsLiked || activePlaylistId == "LM") accountInfo?.thumbnailUrl else activePlaylistAuthorAvatarUrl
+                                    val isLikedPlaylist = activePlaylistIsLiked || activePlaylistId == "LM"
+                                    val isOwnAuthor = isLikedPlaylist ||
+                                        activePlaylistIsLocal ||
+                                        isDownloadsPlaylist ||
+                                        activePlaylistEditable == true ||
+                                        activePlaylistAuthorName == "You" ||
+                                        (accountInfo?.name != null && activePlaylistAuthorName == accountInfo.name)
+                                    val authorName = if (isLikedPlaylist) accountInfo?.name ?: "You" else activePlaylistAuthorName ?: "TuneSpark"
+                                    val authorAvatarUrl = if (isOwnAuthor) {
+                                        accountInfo?.thumbnailUrl ?: activePlaylistAuthorAvatarUrl
+                                    } else {
+                                        activePlaylistAuthorAvatarUrl
+                                    }
+                                    val profileAuthorName = if (isOwnAuthor) {
+                                        accountInfo?.name?.takeIf { it.isNotBlank() } ?: "You"
+                                    } else {
+                                        authorName
+                                    }
 
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.Center,
-                                        modifier = Modifier.padding(top = 4.dp, bottom = 20.dp)
+                                        modifier = Modifier
+                                            .padding(top = 4.dp, bottom = 20.dp)
+                                            .clip(RoundedCornerShape(30.dp))
+                                            .clickable {
+                                                playSoundAndHaptic()
+                                                openAuthorDetail(
+                                                    profileAuthorName,
+                                                    authorAvatarUrl,
+                                                    if (isOwnAuthor) null else activePlaylistAuthorId,
+                                                    isOwnAuthor
+                                                )
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
                                         Box(
                                             modifier = Modifier
@@ -1980,6 +2507,15 @@ fun PlaylistsScreen(
                                             fontSize = 14.sp,
                                             color = Color.Gray,
                                             textAlign = TextAlign.Center
+                                        )
+
+                                        Spacer(modifier = Modifier.width(2.dp))
+
+                                        Icon(
+                                            imageVector = Icons.Default.ChevronRight,
+                                            contentDescription = "Open $authorName's profile",
+                                            tint = Color.Gray,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
 
@@ -2660,6 +3196,7 @@ fun PlaylistsScreen(
                                                             activePlaylistRawItem = item.rawItem
                                                             activePlaylistAuthorName = item.authorName
                                                             activePlaylistAuthorAvatarUrl = item.authorAvatarUrl
+                                                            activePlaylistAuthorId = (item.rawItem as? PlaylistItem)?.author?.id
                                                             activePlaylistOpenedFromArtist = false
                                                             activePlaylistHeader = "Playlist View"
                                                         }
@@ -2929,6 +3466,399 @@ fun PlaylistsScreen(
                     Text(text = "Cancel", color = textColor)
                 }
             }
+        )
+    }
+}
+
+/**
+ * Author / user profile page opened from the "By <author>" row in a playlist
+ * detail. Shows every playlist and artist available for that author; both card
+ * types reuse the app's existing playlist-detail and artist-profile screens.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AuthorDetailContent(
+    authorName: String,
+    authorSubtitle: String,
+    avatarUrl: String?,
+    isSelf: Boolean,
+    playlists: List<LibraryGridItem>,
+    artists: List<LibraryGridItem>,
+    isLoading: Boolean,
+    errorMessage: String?,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    onBack: () -> Unit,
+    onPlaylistClick: (LibraryGridItem) -> Unit,
+    onArtistClick: (LibraryGridItem) -> Unit,
+) {
+    val backgroundColor = MaterialTheme.colorScheme.background
+    val textColor = MaterialTheme.colorScheme.onBackground
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(backgroundColor)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .background(textColor, CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowBack,
+                        contentDescription = "Back",
+                        tint = backgroundColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(16.dp))
+
+                Text(
+                    text = if (isSelf) "Profile" else "Author View",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = textColor
+                )
+            }
+
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp),
+                    contentPadding = PaddingValues(bottom = 96.dp)
+                ) {
+                    item(key = "author_header") {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Box(
+                                modifier = Modifier
+                                    .size(96.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Gray.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (!avatarUrl.isNullOrEmpty()) {
+                                    AsyncImage(
+                                        model = avatarUrl,
+                                        contentDescription = "Author Avatar",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else if (authorName.isNotBlank()) {
+                                    Text(
+                                        text = authorName.take(1).uppercase(),
+                                        color = textColor,
+                                        fontSize = 36.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.AccountCircle,
+                                        contentDescription = "Author",
+                                        tint = textColor,
+                                        modifier = Modifier.size(56.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            Text(
+                                text = authorName.ifBlank { if (isSelf) "You" else "Author" },
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = textColor,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            if (authorSubtitle.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = authorSubtitle,
+                                    fontSize = 13.sp,
+                                    color = Color.Gray,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(20.dp))
+                        }
+                    }
+
+                    if (isLoading) {
+                        item(key = "author_loading") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(color = textColor)
+                            }
+                        }
+                    } else if (errorMessage != null) {
+                        item(key = "author_error") {
+                            Text(
+                                text = errorMessage,
+                                color = Color.Gray,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 24.dp, start = 16.dp, end = 16.dp)
+                            )
+                        }
+                    } else {
+                        item(key = "playlists_header") {
+                            Text(
+                                text = "Playlists",
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = textColor,
+                                modifier = Modifier.padding(bottom = 12.dp)
+                            )
+                        }
+
+                        if (playlists.isEmpty()) {
+                            item(key = "playlists_empty") {
+                                Text(
+                                    text = if (isSelf) "No playlists yet." else "No public playlists yet.",
+                                    color = Color.Gray,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(bottom = 20.dp)
+                                )
+                            }
+                        } else {
+                            items(playlists.chunked(2)) { rowItems ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    rowItems.forEach { item ->
+                                        AuthorPlaylistCard(
+                                            item = item,
+                                            textColor = textColor,
+                                            onClick = { onPlaylistClick(item) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    repeat(2 - rowItems.size) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "artists_header") {
+                            Text(
+                                text = "Artists",
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = textColor,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
+                            )
+                        }
+
+                        if (artists.isEmpty()) {
+                            item(key = "artists_empty") {
+                                Text(
+                                    text = if (isSelf) {
+                                        "No subscribed artists yet."
+                                    } else {
+                                        "Subscribed artists aren't shown publicly on YouTube Music."
+                                    },
+                                    color = Color.Gray,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(bottom = 20.dp)
+                                )
+                            }
+                        } else {
+                            items(artists.chunked(3)) { rowItems ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    rowItems.forEach { item ->
+                                        AuthorArtistCard(
+                                            item = item,
+                                            textColor = textColor,
+                                            onClick = { onArtistClick(item) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    repeat(3 - rowItems.size) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthorPlaylistCard(
+    item: LibraryGridItem,
+    textColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color.Gray.copy(alpha = 0.2f)),
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                item.id == DownloadManager.DOWNLOADS_PLAYLIST_ID -> {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = item.title,
+                        tint = textColor,
+                        modifier = Modifier.size(42.dp)
+                    )
+                }
+
+                item.isLiked -> {
+                    Icon(
+                        imageVector = Icons.Default.Favorite,
+                        contentDescription = item.title,
+                        tint = Color(0xFFFF0000),
+                        modifier = Modifier.size(42.dp)
+                    )
+                }
+
+                !item.thumbnailUrl.isNullOrEmpty() -> {
+                    AsyncImage(
+                        model = item.thumbnailUrl,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                else -> {
+                    Icon(
+                        imageVector = Icons.Default.QueueMusic,
+                        contentDescription = item.title,
+                        tint = textColor,
+                        modifier = Modifier.size(42.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Text(
+            text = item.title,
+            color = textColor,
+            fontWeight = FontWeight.Medium,
+            fontSize = 14.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = item.subtitle,
+            color = Color.Gray,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun AuthorArtistCard(
+    item: LibraryGridItem,
+    textColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(CircleShape)
+                .background(Color.Gray.copy(alpha = 0.2f)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!item.thumbnailUrl.isNullOrEmpty()) {
+                AsyncImage(
+                    model = item.thumbnailUrl,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.AccountCircle,
+                    contentDescription = item.title,
+                    tint = textColor,
+                    modifier = Modifier.size(40.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Text(
+            text = item.title,
+            color = textColor,
+            fontWeight = FontWeight.Medium,
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = "Artist",
+            color = Color.Gray,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
         )
     }
 }
