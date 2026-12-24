@@ -3201,15 +3201,18 @@ object YouTube {
         val value: String,
     ) {
         companion object {
-            val FILTER_SONG = SearchFilter("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D")
-            val FILTER_VIDEO = SearchFilter("EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D")
-            val FILTER_ALBUM = SearchFilter("EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D")
-            val FILTER_ARTIST = SearchFilter("EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D")
-            val FILTER_FEATURED_PLAYLIST = SearchFilter("EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D")
-            val FILTER_COMMUNITY_PLAYLIST = SearchFilter("EgeKAQQoAEABagoQAxAEEAoQCRAF")
-            val FILTER_PODCAST = SearchFilter("EgWKAQJQAWoKEAkQChAFEAMQBA%3D%3D")
-            val FILTER_EPISODE = SearchFilter("EgWKAQJYAWoKEAkQChAFEAMQBA%3D%3D")
-            val FILTER_PROFILE = SearchFilter("EgWKAQJYAWoSEAUQCRADEAQQEBAVEAoQDhAR")
+            // Current YouTube Music search-chip params (WEB_REMIX). Keep these in
+            // sync with the chipCloudRenderer values: the older tokens drifted
+            // (notably FILTER_EPISODE, which selected Profiles instead of Episodes).
+            val FILTER_SONG = SearchFilter("EgWKAQIIAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
+            val FILTER_VIDEO = SearchFilter("EgWKAQIQAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
+            val FILTER_ALBUM = SearchFilter("EgWKAQIYAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
+            val FILTER_ARTIST = SearchFilter("EgWKAQIgAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
+            val FILTER_FEATURED_PLAYLIST = SearchFilter("EgeKAQQoADgBahIQBRAEEA4QAxAJEAoQFRAQEBE%3D")
+            val FILTER_COMMUNITY_PLAYLIST = SearchFilter("EgeKAQQoAEABahIQBRAEEA4QAxAJEAoQFRAQEBE%3D")
+            val FILTER_PODCAST = SearchFilter("EgWKAQJQAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
+            val FILTER_EPISODE = SearchFilter("EgWKAQJIAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
+            val FILTER_PROFILE = SearchFilter("EgWKAQJYAWoSEAUQBBAOEAMQCRAKEBUQEBAR")
         }
     }
 

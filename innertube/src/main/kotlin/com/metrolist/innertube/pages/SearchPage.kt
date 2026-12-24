@@ -178,6 +178,9 @@ object SearchPage {
                             ?.text
                             ?: return null,
                     thumbnail = renderer.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl() ?: return null,
+                    // Some artist results only expose Share in their menu (e.g.
+                    // duplicate/no-content channels); keep them instead of dropping
+                    // the row — the endpoints are nullable on ArtistItem.
                     shuffleEndpoint =
                         renderer.menu
                             ?.menuRenderer
@@ -185,13 +188,15 @@ object SearchPage {
                             ?.find { it.menuNavigationItemRenderer?.icon?.iconType == "MUSIC_SHUFFLE" }
                             ?.menuNavigationItemRenderer
                             ?.navigationEndpoint
-                            ?.watchPlaylistEndpoint ?: return null,
+                            ?.watchPlaylistEndpoint,
                     radioEndpoint =
-                        renderer.menu.menuRenderer.items
-                            .find { it.menuNavigationItemRenderer?.icon?.iconType == "MIX" }
+                        renderer.menu
+                            ?.menuRenderer
+                            ?.items
+                            ?.find { it.menuNavigationItemRenderer?.icon?.iconType == "MIX" }
                             ?.menuNavigationItemRenderer
                             ?.navigationEndpoint
-                            ?.watchPlaylistEndpoint ?: return null,
+                            ?.watchPlaylistEndpoint,
                 )
             }
             renderer.isUserChannel -> {
@@ -302,6 +307,8 @@ object SearchPage {
                             ?.musicPlayButtonRenderer
                             ?.playNavigationEndpoint
                             ?.watchPlaylistEndpoint ?: return null,
+                    // Keep playlists whose menu omits Shuffle / Mix so public
+                    // community playlists are never silently dropped.
                     shuffleEndpoint =
                         renderer.menu
                             ?.menuRenderer
@@ -309,13 +316,15 @@ object SearchPage {
                             ?.find { it.menuNavigationItemRenderer?.icon?.iconType == "MUSIC_SHUFFLE" }
                             ?.menuNavigationItemRenderer
                             ?.navigationEndpoint
-                            ?.watchPlaylistEndpoint ?: return null,
+                            ?.watchPlaylistEndpoint,
                     radioEndpoint =
-                        renderer.menu.menuRenderer.items
-                            .find { it.menuNavigationItemRenderer?.icon?.iconType == "MIX" }
+                        renderer.menu
+                            ?.menuRenderer
+                            ?.items
+                            ?.find { it.menuNavigationItemRenderer?.icon?.iconType == "MIX" }
                             ?.menuNavigationItemRenderer
                             ?.navigationEndpoint
-                            ?.watchPlaylistEndpoint ?: return null,
+                            ?.watchPlaylistEndpoint,
                 )
             }
             renderer.isPodcast -> {

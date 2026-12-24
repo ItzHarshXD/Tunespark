@@ -13,6 +13,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -35,6 +36,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -53,7 +55,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.metrolist.innertube.YouTube
+import com.metrolist.innertube.models.AlbumItem
 import com.metrolist.innertube.models.ArtistItem
+import com.metrolist.innertube.models.EpisodeItem
+import com.metrolist.innertube.models.PlaylistItem
+import com.metrolist.innertube.models.PodcastItem
 import com.metrolist.innertube.models.SongItem
 import com.metrolist.innertube.models.YTItem
 import com.metrolist.innertube.pages.BrowseResult
@@ -61,11 +67,33 @@ import com.tunespark.music.AppScreen
 import com.tunespark.music.ExploreFeed
 import com.tunespark.music.SessionManager
 import com.tunespark.music.provider.JioSaavnSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+/**
+ * The result kinds exposed by YouTube Music search. Each non-Top tab sends the
+ * matching InnerTube search filter; Top keeps the classic combined Artists +
+ * Songs view. Every filter comes from YouTube Music's own search chip params.
+ */
+private enum class SearchResultTab(
+    val label: String,
+    val filter: YouTube.SearchFilter?,
+) {
+    TOP("Top", null),
+    SONGS("Songs", YouTube.SearchFilter.FILTER_SONG),
+    ARTISTS("Artists", YouTube.SearchFilter.FILTER_ARTIST),
+    ALBUMS("Albums", YouTube.SearchFilter.FILTER_ALBUM),
+    PLAYLISTS("Playlists", YouTube.SearchFilter.FILTER_FEATURED_PLAYLIST),
+    COMMUNITY("Public Playlists", YouTube.SearchFilter.FILTER_COMMUNITY_PLAYLIST),
+    VIDEOS("Videos", YouTube.SearchFilter.FILTER_VIDEO),
+    PODCASTS("Podcasts", YouTube.SearchFilter.FILTER_PODCAST),
+    EPISODES("Episodes", YouTube.SearchFilter.FILTER_EPISODE),
+    PROFILES("Profiles", YouTube.SearchFilter.FILTER_PROFILE);
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -141,69 +169,149 @@ fun SearchScreen(
     // only real results are shown. Typing again resets it.
     var isSearchCommitted by remember { mutableStateOf(false) }
 
+    // ── Search result tabs (one per InnerTube filter) ────────────────────────
+    var selectedTab by remember { mutableStateOf(SearchResultTab.TOP) }
+    // The debounced query whose results the tab cache belongs to. Empty while a
+    // new query is being debounced, which also cancels stale tab fetches.
+    var activeQuery by remember { mutableStateOf("") }
+    var tabResults by remember { mutableStateOf<Map<SearchResultTab, List<YTItem>>>(emptyMap()) }
+    var loadingTabs by remember { mutableStateOf<Set<SearchResultTab>>(emptySet()) }
+    var failedTabs by remember { mutableStateOf<Set<SearchResultTab>>(emptySet()) }
+    var tabRetry by remember { mutableStateOf(0) }
+
     LaunchedEffect(searchQuery) {
-        if (searchQuery.isBlank()) {
+        val q = searchQuery
+        if (q.isBlank()) {
             suggestions = emptyList()
             localResults = emptyList()
             artistResults = emptyList()
+            tabResults = emptyMap()
+            loadingTabs = emptySet()
+            failedTabs = emptySet()
+            activeQuery = ""
+            selectedTab = SearchResultTab.TOP
+            localIsSearching = false
             onSearchQueryChange("")
             return@LaunchedEffect
         }
 
-        delay(300)
+        // Invalidate the previous query immediately so stale results can never
+        // sit under a new query or feed the previous tab's in-flight request.
+        activeQuery = ""
+        suggestions = emptyList()
+        localResults = emptyList()
+        artistResults = emptyList()
+        tabResults = emptyMap()
+        loadingTabs = emptySet()
+        failedTabs = emptySet()
         localIsSearching = true
 
-        try {
-            val suggestionRes = withContext(Dispatchers.IO) {
-                YouTube.searchSuggestions(searchQuery)
-            }
-            if (suggestionRes.isSuccess) {
-                suggestions = suggestionRes.getOrNull()?.queries.orEmpty()
-            }
+        delay(300)
+        activeQuery = q
 
-            // Songs + artists are fetched CONCURRENTLY so the slower artist results
-            // no longer lag behind the songs (the skeletons reserve their space).
-            val (resultsRes, artistRes) = coroutineScope {
+        try {
+            // Suggestions + Top's songs and artists are fetched CONCURRENTLY so
+            // the slower artist results no longer lag behind the songs.
+            coroutineScope {
+                val suggestionDeferred = async(Dispatchers.IO) {
+                    YouTube.searchSuggestions(q)
+                }
                 val songsDeferred = async(Dispatchers.IO) {
                     YouTube.search(
-                        query = searchQuery,
+                        query = q,
                         filter = YouTube.SearchFilter.FILTER_SONG
                     )
                 }
                 val artistsDeferred = async(Dispatchers.IO) {
                     YouTube.search(
-                        query = searchQuery,
+                        query = q,
                         filter = YouTube.SearchFilter.FILTER_ARTIST
                     )
                 }
-                songsDeferred.await() to artistsDeferred.await()
-            }
 
-            if (resultsRes.isSuccess) {
-                val items = resultsRes.getOrNull()?.items.orEmpty()
-                localResults = items.filterIsInstance<SongItem>()
-            }
+                val suggestionRes = suggestionDeferred.await()
+                val resultsRes = songsDeferred.await()
+                val artistRes = artistsDeferred.await()
 
-            // Fallback-only JioSaavn: YouTube Music stays the primary catalogue,
-            // and JioSaavn rows are shown only when it returned no songs at all.
-            if (localResults.isEmpty() && SessionManager.isJioSaavnEnabled(context)) {
-                val saavnResults = withContext(Dispatchers.IO) {
-                    runCatching { JioSaavnSource.search(searchQuery) }.getOrDefault(emptyList())
+                if (suggestionRes.isSuccess) {
+                    suggestions = suggestionRes.getOrNull()?.queries.orEmpty()
                 }
-                if (localResults.isEmpty()) {
-                    localResults = saavnResults
+
+                if (resultsRes.isSuccess) {
+                    val items = resultsRes.getOrNull()?.items.orEmpty()
+                    localResults = items.filterIsInstance<SongItem>()
+                }
+
+                // Fallback-only JioSaavn: YouTube Music stays the primary catalogue,
+                // and JioSaavn rows are shown only when it returned no songs at all.
+                if (localResults.isEmpty() && SessionManager.isJioSaavnEnabled(context)) {
+                    val saavnResults = withContext(Dispatchers.IO) {
+                        runCatching { JioSaavnSource.search(q) }.getOrDefault(emptyList())
+                    }
+                    if (localResults.isEmpty()) {
+                        localResults = saavnResults
+                    }
+                }
+
+                // Artist results: shown above the songs so users can navigate straight
+                // to an artist profile from the search screen.
+                if (artistRes.isSuccess) {
+                    artistResults = artistRes.getOrNull()?.items?.filterIsInstance<ArtistItem>().orEmpty()
                 }
             }
-
-            // Artist results: shown above the songs so users can navigate straight
-            // to an artist profile from the search screen.
-            if (artistRes.isSuccess) {
-                artistResults = artistRes.getOrNull()?.items?.filterIsInstance<ArtistItem>().orEmpty()
-            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
         } finally {
-            localIsSearching = false
+            if (activeQuery == q) {
+                localIsSearching = false
+            }
+        }
+    }
+
+    // Lazily loads the selected non-Top tab for the debounced query. Results are
+    // cached per tab until the query changes, so switching back is instant.
+    LaunchedEffect(activeQuery, selectedTab, tabRetry) {
+        val q = activeQuery
+        val tab = selectedTab
+        val filter = tab.filter
+        if (q.isBlank() || filter == null) return@LaunchedEffect
+        if (tab in failedTabs) return@LaunchedEffect
+        if (tabResults.containsKey(tab) || tab in loadingTabs) return@LaunchedEffect
+
+        loadingTabs = loadingTabs + tab
+        try {
+            val result = withContext(Dispatchers.IO) {
+                YouTube.search(query = q, filter = filter)
+            }
+            if (activeQuery != q) return@LaunchedEffect
+            if (result.isSuccess) {
+                var items: List<YTItem> = result.getOrNull()?.items.orEmpty()
+                if (tab == SearchResultTab.SONGS) {
+                    val songs = items.filterIsInstance<SongItem>()
+                    if (songs.isEmpty() && SessionManager.isJioSaavnEnabled(context)) {
+                        val saavnResults = withContext(Dispatchers.IO) {
+                            runCatching { JioSaavnSource.search(q) }.getOrDefault(emptyList())
+                        }
+                        if (saavnResults.isNotEmpty()) items = saavnResults
+                    }
+                }
+                tabResults = tabResults + (tab to items)
+            } else {
+                failedTabs = failedTabs + tab
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e.printStackTrace()
+            if (activeQuery == q) {
+                failedTabs = failedTabs + tab
+            }
+        } finally {
+            if (activeQuery == q || activeQuery.isBlank()) {
+                loadingTabs = loadingTabs - tab
+            }
         }
     }
 
@@ -319,6 +427,7 @@ fun SearchScreen(
                 if (searchQuery.isNotEmpty()) {
                     IconButton(
                         onClick = {
+                            isSearchCommitted = false
                             onSearchQueryChange("")
                             focusRequester.requestFocus()
                         }
@@ -368,6 +477,16 @@ fun SearchScreen(
         )
 
         Spacer(modifier = Modifier.height(12.dp))
+
+        // Result-kind tabs sit directly below the search bar (hidden on the
+        // Explore grid and on Explore mood / genre pages).
+        if (!showExplore && searchQuery.isNotBlank()) {
+            SearchResultTabPills(
+                selectedTab = selectedTab,
+                onTabSelected = { tab -> selectedTab = tab }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
         }
 
         if (showExplore) {
@@ -430,6 +549,25 @@ fun SearchScreen(
         val showSearchSkeletons = localIsSearching && !isSearchCommitted
         val skeletonColor = textColor.copy(alpha = 0.10f)
 
+        val activeTab = selectedTab
+        val activeItems = tabResults[activeTab].orEmpty()
+        val activeTabFailed = activeTab != SearchResultTab.TOP && activeTab in failedTabs
+        val activeTabLoading = activeTab != SearchResultTab.TOP && (
+            (searchQuery.isNotBlank() && activeQuery != searchQuery) ||
+                activeTab in loadingTabs ||
+                (!tabResults.containsKey(activeTab) && activeTab !in failedTabs)
+            )
+        // Songs, videos and episodes all render as playable song rows; albums,
+        // playlists, artists, podcasts and profiles render as shelf-style rows.
+        val activeSongs = activeItems.mapNotNull { item ->
+            when (item) {
+                is SongItem -> item
+                is EpisodeItem -> item.asSongItem()
+                else -> null
+            }
+        }
+        val activeTiles = activeItems.filterNot { it is SongItem || it is EpisodeItem }
+
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -437,6 +575,8 @@ fun SearchScreen(
             contentPadding = PaddingValues(bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            when (activeTab) {
+            SearchResultTab.TOP -> {
             if (searchQuery.isNotEmpty() && !isSearchCommitted && suggestions.isNotEmpty()) {
                 items(suggestions.take(3)) { suggestion ->
                     Row(
@@ -771,7 +911,397 @@ fun SearchScreen(
                     }
                 }
             }
+            }
+            else -> {
+                if (activeTabLoading) {
+                    items(6) {
+                        SearchTabSkeletonRow(
+                            skeletonColor = skeletonColor,
+                            circular = activeTab == SearchResultTab.ARTISTS ||
+                                activeTab == SearchResultTab.PROFILES
+                        )
+                    }
+                } else if (activeTabFailed) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "Couldn't load ${activeTab.label.lowercase()}.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.Gray,
+                                textAlign = TextAlign.Center
+                            )
+                            TextButton(
+                                onClick = {
+                                    failedTabs = failedTabs - activeTab
+                                    tabRetry++
+                                }
+                            ) {
+                                Text(
+                                    text = "Retry",
+                                    color = textColor,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                } else if (activeItems.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 32.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "No ${activeTab.label.lowercase()} found.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.Gray,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    if (activeSongs.isNotEmpty()) {
+                        items(activeSongs, key = { "result_song_${it.id}" }) { song ->
+                            SearchSongResultRow(
+                                song = song,
+                                onPlay = onPlaySong,
+                                onLongPress = onSongLongPress,
+                                onPlayNext = onPlayNextSong,
+                                onAddToQueue = onAddToQueueSong
+                            )
+                        }
+                    }
+                    if (activeTiles.isNotEmpty()) {
+                        items(activeTiles, key = { "result_item_${it.id}" }) { item ->
+                            SearchYTItemResultRow(
+                                item = item,
+                                onArtistClick = onArtistClick,
+                                onOpenItem = onOpenExploreItem
+                            )
+                        }
+                    }
+                }
+            }
+            }
         }
+        }
+    }
+}
+
+/** Horizontally-scrolling result-kind pills directly under the search bar. */
+@Composable
+private fun SearchResultTabPills(
+    selectedTab: SearchResultTab,
+    onTabSelected: (SearchResultTab) -> Unit
+) {
+    val textColor = MaterialTheme.colorScheme.onBackground
+    val backgroundColor = MaterialTheme.colorScheme.background
+    val context = LocalContext.current
+    val view = LocalView.current
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    val isDarkTheme = backgroundColor == Color.Black
+
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp)
+    ) {
+        items(SearchResultTab.values()) { tab ->
+            val isSelected = tab == selectedTab
+            Box(
+                modifier = Modifier
+                    .then(if (isSelected) Modifier.shadow(4.dp, CircleShape) else Modifier)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) Color(0xFFFF0000)
+                        else if (isDarkTheme) Color(0xFF16161A)
+                        else Color(0xFFF2F2F5)
+                    )
+                    .border(
+                        1.dp,
+                        if (isSelected) Color(0xFFFF0000) else textColor.copy(alpha = 0.2f),
+                        CircleShape
+                    )
+                    .clickable {
+                        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        onTabSelected(tab)
+                    }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = tab.label,
+                    color = if (isSelected) Color.White else textColor,
+                    fontSize = 13.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+/** Greyed-out row reserving space while a non-Top search tab is loading. */
+@Composable
+private fun SearchTabSkeletonRow(
+    skeletonColor: Color,
+    circular: Boolean = false
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp, horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(if (circular) CircleShape else RoundedCornerShape(8.dp))
+                .background(skeletonColor)
+        )
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.6f)
+                    .height(14.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(skeletonColor)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.4f)
+                    .height(11.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(skeletonColor)
+            )
+        }
+    }
+}
+
+/** Playable song / video / episode row used by the Songs, Videos and Episodes tabs. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SearchSongResultRow(
+    song: SongItem,
+    onPlay: (SongItem) -> Unit,
+    onLongPress: (SongItem) -> Unit,
+    onPlayNext: (SongItem) -> Unit,
+    onAddToQueue: (SongItem) -> Unit
+) {
+    val textColor = MaterialTheme.colorScheme.onBackground
+    val context = LocalContext.current
+    val view = LocalView.current
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    val subtitle = song.artists.joinToString(", ") { it.name }
+        .ifBlank { song.album?.name.orEmpty() }
+
+    SwipeQueueContainer(
+        onPlayNext = { onPlayNext(song) },
+        onAddToQueue = { onAddToQueue(song) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = { onPlay(song) },
+                    onLongClick = {
+                        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        onLongPress(song)
+                    }
+                )
+                .padding(vertical = 6.dp, horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AsyncImage(
+                model = song.thumbnail,
+                contentDescription = "Artwork",
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.secondary),
+                contentScale = ContentScale.Crop
+            )
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    fontWeight = FontWeight.Normal,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = textColor.copy(alpha = 0.6f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable {
+                        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        onLongPress(song)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = "More options",
+                    tint = textColor.copy(alpha = 0.55f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Non-song search result row: albums, playlists, artists, podcasts and
+ * profiles. Tapping routes to the app's existing artist / playlist / album
+ * deep-link handlers.
+ */
+@Composable
+private fun SearchYTItemResultRow(
+    item: YTItem,
+    onArtistClick: (ArtistItem) -> Unit,
+    onOpenItem: (rawItem: YTItem, id: String, name: String, thumbnail: String?, subtitle: String?) -> Unit
+) {
+    val textColor = MaterialTheme.colorScheme.onBackground
+    val context = LocalContext.current
+    val view = LocalView.current
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    val isArtist = item is ArtistItem
+    val subtitle = when (item) {
+        is AlbumItem -> listOfNotNull(
+            item.artists?.joinToString(", ") { it.name }?.takeIf { it.isNotBlank() },
+            item.year?.toString()
+        ).joinToString(" • ").ifBlank { "Album" }
+
+        is PlaylistItem -> listOfNotNull(
+            item.author?.name?.takeIf { it.isNotBlank() },
+            item.songCountText
+        ).joinToString(" • ").ifBlank { "Playlist" }
+
+        is ArtistItem -> if (item.isProfile) "Profile" else "Artist"
+
+        is PodcastItem -> listOfNotNull(
+            item.author?.name?.takeIf { it.isNotBlank() },
+            item.episodeCountText
+        ).joinToString(" • ").ifBlank { "Podcast" }
+
+        else -> ""
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                when (item) {
+                    is ArtistItem -> onArtistClick(item)
+                    is AlbumItem -> onOpenItem(
+                        item,
+                        item.browseId,
+                        item.title,
+                        item.thumbnail,
+                        item.year?.toString() ?: "Album"
+                    )
+
+                    is PlaylistItem -> onOpenItem(
+                        item,
+                        item.id.removePrefix("VL"),
+                        item.title,
+                        item.thumbnail,
+                        item.songCountText ?: item.author?.name ?: "Playlist"
+                    )
+
+                    is PodcastItem -> onOpenItem(
+                        item,
+                        item.playEndpoint?.playlistId ?: item.id.removePrefix("VL"),
+                        item.title,
+                        item.thumbnail,
+                        item.episodeCountText ?: item.author?.name ?: "Podcast"
+                    )
+
+                    else -> onOpenItem(
+                        item,
+                        item.id.removePrefix("VL"),
+                        item.title,
+                        item.thumbnail,
+                        subtitle.ifBlank { null }
+                    )
+                }
+            }
+            .padding(vertical = 6.dp, horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(if (isArtist) CircleShape else RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.secondary),
+            contentAlignment = Alignment.Center
+        ) {
+            if (item.thumbnail != null) {
+                AsyncImage(
+                    model = item.thumbnail,
+                    contentDescription = item.title,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            } else if (isArtist) {
+                Icon(
+                    imageVector = Icons.Default.AccountCircle,
+                    contentDescription = item.title,
+                    tint = textColor.copy(alpha = 0.6f),
+                    modifier = Modifier.size(40.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.title,
+                fontWeight = FontWeight.Normal,
+                style = MaterialTheme.typography.bodyLarge,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = textColor.copy(alpha = 0.6f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
