@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,9 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.SongItem
-import com.metrolist.innertube.pages.HistoryPage
 import com.tunespark.music.AppScreen
 import com.tunespark.music.SessionManager
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +45,7 @@ fun RecentsScreen(
     onSongLongPress: (SongItem) -> Unit = {},
     onPlayNextSong: (SongItem) -> Unit = {},
     onAddToQueueSong: (SongItem) -> Unit = {},
+    onHistoryChanged: () -> Unit = {},
     onNavigate: (AppScreen) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -66,6 +66,7 @@ fun RecentsScreen(
     var allSongs by remember { mutableStateOf<List<Pair<SongItem, Long>>>(emptyList()) }
     var visibleSongsCount by remember { mutableStateOf(50) }
     var isLoading by remember { mutableStateOf(true) }
+    var showClearAllDialog by remember { mutableStateOf(false) }
 
     val paginatedSongs = remember(allSongs, visibleSongsCount) {
         allSongs.take(visibleSongsCount)
@@ -73,6 +74,20 @@ fun RecentsScreen(
 
     val sections = remember(paginatedSongs) {
         groupLocalHistoryByDate(paginatedSongs)
+    }
+
+    val removeHistoryEntry: (SongItem, Long) -> Unit = { song, timestamp ->
+        if (SessionManager.removeSongFromHistory(context, song.id, timestamp)) {
+            val index = allSongs.indexOfFirst {
+                it.first.id == song.id && it.second == timestamp
+            }
+            if (index != -1) {
+                val updated = allSongs.toMutableList()
+                updated.removeAt(index)
+                allSongs = updated
+            }
+            onHistoryChanged()
+        }
     }
 
     BackHandler {
@@ -141,6 +156,24 @@ fun RecentsScreen(
                     fontWeight = FontWeight.Bold,
                     color = textColor
                 )
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                if (allSongs.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            playSoundAndHaptic()
+                            showClearAllDialog = true
+                        }
+                    ) {
+                        Text(
+                            text = "Clear all",
+                            color = textColor.copy(alpha = 0.6f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
             if (isLoading) {
@@ -188,7 +221,7 @@ fun RecentsScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     sections.forEach { section ->
-                        if (section.songs.isNotEmpty()) {
+                        if (section.entries.isNotEmpty()) {
                             item {
                                 Text(
                                     text = section.title,
@@ -199,7 +232,9 @@ fun RecentsScreen(
                                 )
                             }
 
-                            items(section.songs) { song ->
+                            items(section.entries) { entry ->
+                                val song = entry.first
+                                val timestamp = entry.second
                                 SwipeQueueContainer(
                                     onPlayNext = { onPlayNextSong(song) },
                                     onAddToQueue = { onAddToQueueSong(song) }
@@ -263,6 +298,25 @@ fun RecentsScreen(
 
                                     Spacer(modifier = Modifier.width(6.dp))
 
+                                    // One-tap remove from local listening history.
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                playSoundAndHaptic()
+                                                removeHistoryEntry(song, timestamp)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Remove ${song.title} from history",
+                                            tint = textColor.copy(alpha = 0.55f),
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+
                                     // Minimal three-dot quick action button (opens the
                                     // same quick action view as a long press).
                                     Box(
@@ -292,9 +346,45 @@ fun RecentsScreen(
             }
         }
     }
+
+    if (showClearAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            title = { Text("Clear listening history?") },
+            text = { Text("This removes every song from your Recents list. This can't be undone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        playSoundAndHaptic()
+                        SessionManager.clearLocalHistory(context)
+                        allSongs = emptyList()
+                        visibleSongsCount = 50
+                        onHistoryChanged()
+                        showClearAllDialog = false
+                    }
+                ) {
+                    Text(
+                        text = "Clear all",
+                        color = Color(0xFFFF0000),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
-private fun groupLocalHistoryByDate(localHistory: List<Pair<SongItem, Long>>): List<HistoryPage.HistorySection> {
+private data class LocalHistorySection(
+    val title: String,
+    val entries: List<Pair<SongItem, Long>>
+)
+
+private fun groupLocalHistoryByDate(localHistory: List<Pair<SongItem, Long>>): List<LocalHistorySection> {
     val today = java.time.LocalDate.now()
     val yesterday = today.minusDays(1)
     val formatter = java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", java.util.Locale.ENGLISH)
@@ -308,10 +398,10 @@ private fun groupLocalHistoryByDate(localHistory: List<Pair<SongItem, Long>>): L
             yesterday -> "Yesterday"
             else -> formatter.format(date)
         }
-    }.map { (title, pairs) ->
-        HistoryPage.HistorySection(
+    }.map { (title, entries) ->
+        LocalHistorySection(
             title = title,
-            songs = pairs.map { it.first }
+            entries = entries
         )
     }
 }

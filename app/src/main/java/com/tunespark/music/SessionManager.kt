@@ -61,6 +61,11 @@ object SessionManager {
     fun initialize(context: Context) {
         val cookie = getPrefs(context).getString(KEY_COOKIE, null)
         YouTube.cookie = cookie
+        // Make browse calls (home feed, explore, artist/album/playlist pages)
+        // use the signed-in session so Home's personalized shelves
+        // (Mixed for you, Similar to <artist>, Featured playlists for you…)
+        // are returned instead of the anonymous public feed.
+        YouTube.useLoginForBrowse = cookie != null
         LikedSongManager.init(context)
 
         // Migrate/override old default values for first-time or existing installations
@@ -102,6 +107,7 @@ object SessionManager {
             .putString(KEY_COOKIE, cookie)
             .apply()
         YouTube.cookie = cookie
+        YouTube.useLoginForBrowse = true
         LikedSongManager.refreshLikedSongs(context)
     }
 
@@ -145,6 +151,7 @@ object SessionManager {
             .remove(KEY_USER_THUMBNAIL)
             .apply()
         YouTube.cookie = null
+        YouTube.useLoginForBrowse = false
         LikedSongManager.clear(context)
     }
 
@@ -179,32 +186,76 @@ object SessionManager {
             historyScope.launch(Dispatchers.IO) {
                 synchronized(historyLock) {
                     val listToSerialize = cachedHistory ?: newList
-                    val finalArray = JSONArray()
-                    for (pair in listToSerialize) {
-                        val songItem = pair.first
-                        val ts = pair.second
-                        val songJson = JSONObject().apply {
-                            put("id", songItem.id)
-                            put("title", songItem.title)
-                            put("thumbnail", songItem.thumbnail)
-                            put("timestamp", ts)
-                            val artistsArray = JSONArray()
-                            songItem.artists.forEach { artist ->
-                                artistsArray.put(JSONObject().apply {
-                                    put("name", artist.name)
-                                    put("id", artist.id ?: "")
-                                })
-                            }
-                            put("artists", artistsArray)
-                        }
-                        finalArray.put(songJson)
-                    }
-                    getPrefs(context).edit()
-                        .putString(KEY_LOCAL_HISTORY, finalArray.toString())
-                        .apply()
+                    persistHistorySnapshot(context, listToSerialize)
                 }
             }
         }
+    }
+
+    /**
+     * Removes a single listening-history entry (matched by song id + record
+     * timestamp so repeated plays of the same song can be removed independently).
+     * Returns true when an entry was removed.
+     */
+    fun removeSongFromHistory(context: Context, songId: String, timestamp: Long): Boolean {
+        synchronized(historyLock) {
+            val currentList = getLocalHistoryWithTimestamps(context)
+            val index = currentList.indexOfFirst {
+                it.first.id == songId && it.second == timestamp
+            }
+            if (index == -1) return false
+
+            val newList = currentList.toMutableList()
+            newList.removeAt(index)
+            cachedHistory = newList
+
+            historyScope.launch(Dispatchers.IO) {
+                synchronized(historyLock) {
+                    persistHistorySnapshot(context, cachedHistory ?: newList)
+                }
+            }
+            return true
+        }
+    }
+
+    /**
+     * Clears all locally stored listening history.
+     */
+    fun clearLocalHistory(context: Context) {
+        synchronized(historyLock) {
+            cachedHistory = emptyList()
+            historyScope.launch(Dispatchers.IO) {
+                synchronized(historyLock) {
+                    persistHistorySnapshot(context, cachedHistory ?: emptyList())
+                }
+            }
+        }
+    }
+
+    private fun persistHistorySnapshot(context: Context, snapshot: List<Pair<SongItem, Long>>) {
+        val finalArray = JSONArray()
+        for (pair in snapshot) {
+            val songItem = pair.first
+            val ts = pair.second
+            val songJson = JSONObject().apply {
+                put("id", songItem.id)
+                put("title", songItem.title)
+                put("thumbnail", songItem.thumbnail)
+                put("timestamp", ts)
+                val artistsArray = JSONArray()
+                songItem.artists.forEach { artist ->
+                    artistsArray.put(JSONObject().apply {
+                        put("name", artist.name)
+                        put("id", artist.id ?: "")
+                    })
+                }
+                put("artists", artistsArray)
+            }
+            finalArray.put(songJson)
+        }
+        getPrefs(context).edit()
+            .putString(KEY_LOCAL_HISTORY, finalArray.toString())
+            .apply()
     }
 
     /**

@@ -40,6 +40,7 @@ import com.metrolist.innertube.models.Artist
 import com.metrolist.innertube.models.ArtistItem
 import com.metrolist.innertube.models.PlaylistItem
 import com.metrolist.innertube.models.WatchEndpoint
+import com.metrolist.innertube.pages.HomePage
 import com.tunespark.music.ui.theme.TunesparkTheme
 import com.tunespark.music.ui.screens.*
 import com.tunespark.music.cast.CastManager
@@ -71,6 +72,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+
+/**
+ * Home shelves from YouTube.home() that should NOT be rendered because Home
+ * already has a dedicated section with the same content, or because the shelf
+ * is explicitly removed from Home ("New releases", "Listen together").
+ */
+private fun shouldSkipHomeShelf(title: String): Boolean {
+    val normalized = title.trim().lowercase()
+    return normalized.startsWith("new release") ||
+        normalized.startsWith("listen together") ||
+        normalized == "quick picks" ||
+        normalized == "from the community" ||
+        normalized == "from your library"
+}
 
 private fun getScreenDepth(screen: AppScreen): Int {
     return when (screen) {
@@ -721,6 +736,7 @@ fun MainPlayerScreen(
     }
 
     var localHistorySize by remember { mutableStateOf(SessionManager.getLocalHistory(context).size) }
+    var localHistoryRevision by remember { mutableStateOf(0) }
 
     LaunchedEffect(currentSongTitle, currentSongArtist) {
         if (currentSongTitle != "No Track Loaded" &&
@@ -764,6 +780,7 @@ fun MainPlayerScreen(
                     )
                     SessionManager.addSongToHistory(context, songItem)
                     localHistorySize = SessionManager.getLocalHistory(context).size
+                    localHistoryRevision++
                 }
             }
         }
@@ -1304,6 +1321,11 @@ fun MainPlayerScreen(
     // other Home sections to avoid hammering the network every few songs.
     val homeCommunityBucket = localHistorySize / 15
 
+    // The YouTube Music home feed browse is also relatively heavy, so the
+    // personalized shelf row refreshes on the same coarse cadence as the
+    // community engine (plus sign-in changes and pull-to-refresh).
+    val homeShelvesBucket = localHistorySize / 15
+
     var homeSpeedDialSongs by remember { mutableStateOf<List<SongItem>>(emptyList()) }
     var isHomeSpeedDialLoading by remember { mutableStateOf(false) }
 
@@ -1316,9 +1338,13 @@ fun MainPlayerScreen(
     var homeQuickPicksSongs by remember { mutableStateOf<List<SongItem>>(emptyList()) }
     var isHomeQuickPicksLoading by remember { mutableStateOf(false) }
 
-    // Home "New releases" section (YouTube Music's new-releases album shelf)
-    var homeNewReleaseAlbums by remember { mutableStateOf<List<AlbumItem>>(emptyList()) }
-    var isHomeNewReleasesLoading by remember { mutableStateOf(false) }
+    // Home YouTube Music–style shelves (Mixed for you, Similar to <artist>,
+    // Featured playlists for you, Albums & singles, Charts, etc.) from the
+    // :innertube module's existing YouTube.home() feed. Shelves already
+    // represented by dedicated Home sections (Quick picks, From the community,
+    // From your library), New releases, and Listen together are filtered out.
+    var homeYTMusicShelves by remember { mutableStateOf<List<HomePage.Section>>(emptyList()) }
+    var isHomeYTMusicShelvesLoading by remember { mutableStateOf(false) }
 
     // Home "From your library" section (on-device + account playlists merged)
     var homeLibraryPlaylists by remember { mutableStateOf<List<HomeLibraryPlaylist>>(emptyList()) }
@@ -1473,23 +1499,44 @@ fun MainPlayerScreen(
         }
     }
 
-    // ── Home "New releases" section loader ──
-    // Uses the :innertube module's existing newReleaseAlbums() browse
-    // (FEmusic_new_releases_albums). The shelf is identical signed in or out.
-    // Re-fetches on pull-to-refresh; automatic refreshes swap the list in place.
-    LaunchedEffect(homeRefreshTrigger) {
-        if (homeNewReleaseAlbums.isEmpty()) isHomeNewReleasesLoading = true
+    // ── Home YouTube Music shelves loader ──
+    // Consumes the :innertube module's existing YouTube.home() browse and
+    // renders every personalized carousel shelf it returns (Mixed for you,
+    // Similar to <artist>, Featured playlists for you, Albums & singles…).
+    // Shelves that duplicate dedicated Home sections, plus any New releases
+    // or Listen together shelf (explicitly removed from Home), are filtered
+    // out. Re-fetches on pull-to-refresh and on the coarse personalization
+    // cadence; automatic refreshes swap the shelves in place, and a failed
+    // refresh keeps the previous shelves instead of wiping the Home screen.
+    LaunchedEffect(userSignedIn, homeShelvesBucket, homeRefreshTrigger) {
+        if (homeYTMusicShelves.isEmpty()) isHomeYTMusicShelvesLoading = true
         withContext(Dispatchers.IO) {
             try {
-                val albums = YouTube.newReleaseAlbums().getOrNull().orEmpty().take(10)
-                withContext(Dispatchers.Main) {
-                    homeNewReleaseAlbums = albums
+                val result = YouTube.home()
+                if (result.isSuccess) {
+                    val shelves = result.getOrNull()?.sections.orEmpty()
+                        .filterNot { shouldSkipHomeShelf(it.title) }
+                        .mapNotNull { section ->
+                            val supportedItems = section.items.filter {
+                                it is SongItem || it is AlbumItem ||
+                                    it is PlaylistItem || it is ArtistItem
+                            }
+                            if (supportedItems.isEmpty()) {
+                                null
+                            } else {
+                                section.copy(items = supportedItems)
+                            }
+                        }
+                        .distinctBy { it.title.trim().lowercase() }
+                    withContext(Dispatchers.Main) {
+                        homeYTMusicShelves = shelves
+                    }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
             withContext(Dispatchers.Main) {
-                isHomeNewReleasesLoading = false
+                isHomeYTMusicShelvesLoading = false
             }
         }
     }
@@ -1560,7 +1607,7 @@ fun MainPlayerScreen(
     // re-keys on the history size (which already grows as songs are captured)
     // instead of `currentSongTitle` — the old key re-ran on every track change,
     // wiping the section to its skeleton even when nothing new had been added.
-    LaunchedEffect(userSignedIn, localHistorySize, homeRefreshTrigger) {
+    LaunchedEffect(userSignedIn, localHistorySize, localHistoryRevision, homeRefreshTrigger) {
         if (homeRecentsSongs.isEmpty()) isHomeRecentsLoading = true
         withContext(Dispatchers.IO) {
             try {
@@ -2118,13 +2165,16 @@ fun MainPlayerScreen(
                         libraryPlaylistFromExternal = true
                         currentScreen = AppScreen.PLAYLISTS
                     },
+                    onArtistClick = { artist ->
+                        onQuickActionOpenArtist(artist.id, artist.title)
+                    },
                     onRefresh = { homeRefreshTrigger++ },
                     speedDialSongs = homeSpeedDialSongs,
                     isSpeedDialLoading = isHomeSpeedDialLoading,
                     communityPlaylists = homeCommunityPlaylists,
                     isCommunityLoading = isHomeCommunityLoading,
-                    newReleaseAlbums = homeNewReleaseAlbums,
-                    isNewReleasesLoading = isHomeNewReleasesLoading,
+                    homeYTMusicShelves = homeYTMusicShelves,
+                    isHomeYTMusicShelvesLoading = isHomeYTMusicShelvesLoading,
                     libraryPlaylists = homeLibraryPlaylists,
                     isLibraryLoading = isHomeLibraryLoading,
                     recentsSongs = homeRecentsSongs,
@@ -2426,6 +2476,10 @@ fun MainPlayerScreen(
                                     onSongLongPress = showQuickActions,
                                     onPlayNextSong = onQuickActionPlayNext,
                                     onAddToQueueSong = onQuickActionAddToQueue,
+                                    onHistoryChanged = {
+                                        localHistorySize = SessionManager.getLocalHistory(context).size
+                                        localHistoryRevision++
+                                    },
                                     onNavigate = navigateHandler
                                 )
                             }

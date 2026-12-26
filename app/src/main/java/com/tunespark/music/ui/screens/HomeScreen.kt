@@ -70,9 +70,12 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import android.media.AudioManager
 import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.AlbumItem
+import com.metrolist.innertube.models.ArtistItem
 import com.metrolist.innertube.models.PlaylistItem
 import com.metrolist.innertube.models.SongItem
 import com.metrolist.innertube.models.WatchEndpoint
+import com.metrolist.innertube.models.YTItem
+import com.metrolist.innertube.pages.HomePage
 import com.tunespark.music.LocalPlaylistManager
 import com.tunespark.music.R
 import com.tunespark.music.SessionManager
@@ -118,6 +121,7 @@ fun HomeScreen(
     onSongLongPress: (SongItem) -> Unit = {},
     onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
     onPlaylistClick: (CommunityPlaylistData) -> Unit,
+    onArtistClick: (ArtistItem) -> Unit = {},
     onRefresh: () -> Unit,
     
     // Hoisted HomeScreen states passed from MainActivity.kt
@@ -125,8 +129,8 @@ fun HomeScreen(
     isSpeedDialLoading: Boolean,
     communityPlaylists: List<CommunityPlaylistData>,
     isCommunityLoading: Boolean,
-    newReleaseAlbums: List<AlbumItem>,
-    isNewReleasesLoading: Boolean,
+    homeYTMusicShelves: List<HomePage.Section>,
+    isHomeYTMusicShelvesLoading: Boolean,
     libraryPlaylists: List<HomeLibraryPlaylist>,
     isLibraryLoading: Boolean,
     recentsSongs: List<SongItem>,
@@ -452,8 +456,8 @@ fun HomeScreen(
                             isSpeedDialLoading = isSpeedDialLoading,
                             communityPlaylists = communityPlaylists,
                             isCommunityLoading = isCommunityLoading,
-                            newReleaseAlbums = newReleaseAlbums,
-                            isNewReleasesLoading = isNewReleasesLoading,
+                            homeYTMusicShelves = homeYTMusicShelves,
+                            isHomeYTMusicShelvesLoading = isHomeYTMusicShelvesLoading,
                             libraryPlaylists = libraryPlaylists,
                             isLibraryLoading = isLibraryLoading,
                             recentsSongs = recentsSongs,
@@ -483,7 +487,8 @@ fun HomeScreen(
                             onPlaylistClick = { data ->
                                 playSoundAndHaptic()
                                 onPlaylistClick(data)
-                            }
+                            },
+                            onArtistClick = onArtistClick
                         )
                         Spacer(modifier = Modifier.height(96.dp))
                     }
@@ -502,8 +507,8 @@ private fun IdleContent(
     isSpeedDialLoading: Boolean,
     communityPlaylists: List<CommunityPlaylistData>,
     isCommunityLoading: Boolean,
-    newReleaseAlbums: List<AlbumItem>,
-    isNewReleasesLoading: Boolean,
+    homeYTMusicShelves: List<HomePage.Section>,
+    isHomeYTMusicShelvesLoading: Boolean,
     libraryPlaylists: List<HomeLibraryPlaylist>,
     isLibraryLoading: Boolean,
     recentsSongs: List<SongItem>,
@@ -515,7 +520,8 @@ private fun IdleContent(
     onSongLongPress: (SongItem) -> Unit = {},
     onStartRadio: () -> Unit,
     onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
-    onPlaylistClick: (CommunityPlaylistData) -> Unit
+    onPlaylistClick: (CommunityPlaylistData) -> Unit,
+    onArtistClick: (ArtistItem) -> Unit = {}
 ) {
     Column(
         modifier = Modifier.fillMaxWidth()
@@ -552,6 +558,42 @@ private fun IdleContent(
             onSongLongPress = onSongLongPress
         )
 
+        // YouTube Music–style personalized shelves returned by the :innertube
+        // module's existing YouTube.home() feed (Mixed for you, Similar to
+        // <artist>, Featured playlists for you, Albums & singles, etc.).
+        // New releases, Listen together, and shelves already covered by
+        // dedicated Home sections are filtered out in the MainActivity loader.
+        if (isHomeYTMusicShelvesLoading || homeYTMusicShelves.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(40.dp))
+
+            HomeYTMusicShelvesView(
+                shelves = homeYTMusicShelves,
+                isLoading = isHomeYTMusicShelvesLoading,
+                textColor = textColor,
+                onPlaySong = onPlaySong,
+                onSongLongPress = onSongLongPress,
+                onPlayPlaylist = onPlayPlaylist,
+                onPlaylistClick = onPlaylistClick,
+                onArtistClick = onArtistClick
+            )
+        }
+
+        // "From your library" — the user's own playlists (on-device + account
+        // synced). Only rendered when the user has 3 or more playlists, so a
+        // brand-new library never shows a near-empty shelf.
+        if (libraryPlaylists.size >= 3) {
+            Spacer(modifier = Modifier.height(40.dp))
+
+            FromYourLibraryView(
+                playlists = libraryPlaylists,
+                isLoading = isLibraryLoading,
+                textColor = textColor,
+                primaryColor = primaryColor,
+                onPlayPlaylist = onPlayPlaylist
+            )
+        }
+
+        // "From the community" sits at the very bottom of the Home screen.
         Spacer(modifier = Modifier.height(40.dp))
 
         CommunityPlaylistsView(
@@ -564,39 +606,6 @@ private fun IdleContent(
             onSongLongPress = onSongLongPress,
             onPlaylistClick = onPlaylistClick
         )
-
-        // "New releases" — latest albums from YouTube Music's new-releases
-        // shelf (via the :innertube module's existing newReleaseAlbums API).
-        // Sits at the bottom of the Home screen, below From the community.
-        // Hidden entirely when the shelf comes back empty.
-        if (isNewReleasesLoading || newReleaseAlbums.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(40.dp))
-
-            NewReleasesView(
-                albums = newReleaseAlbums,
-                isLoading = isNewReleasesLoading,
-                textColor = textColor,
-                primaryColor = primaryColor,
-                onPlayPlaylist = onPlayPlaylist,
-                onSongLongPress = onSongLongPress
-            )
-        }
-
-        // "From your library" — the user's own playlists (on-device + account
-        // synced). Sits at the very bottom of the Home screen. Only rendered
-        // when the user has 3 or more playlists, so a brand-new library never
-        // shows a near-empty shelf.
-        if (libraryPlaylists.size >= 3) {
-            Spacer(modifier = Modifier.height(40.dp))
-
-            FromYourLibraryView(
-                playlists = libraryPlaylists,
-                isLoading = isLibraryLoading,
-                textColor = textColor,
-                primaryColor = primaryColor,
-                onPlayPlaylist = onPlayPlaylist
-            )
-        }
 
         Spacer(modifier = Modifier.height(40.dp))
     }
@@ -2898,55 +2907,143 @@ fun RecentsHistoryDetailView(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Home "New releases" section — latest albums from YouTube Music's
-// new-releases shelf via the :innertube module's existing
-// `YouTube.newReleaseAlbums()` API (no module changes).
+// Home YouTube Music shelves — personalized shelves returned by YouTube
+// Music's own home feed (Mixed for you, Similar to <artist>, Featured
+// playlists for you, Albums & singles, Charts, etc.) via the :innertube
+// module's existing `YouTube.home()` API (no module changes).
 // ─────────────────────────────────────────────────────────────────────────────
 
 @Composable
-fun NewReleasesView(
-    albums: List<AlbumItem>,
+fun HomeYTMusicShelvesView(
+    shelves: List<HomePage.Section>,
     isLoading: Boolean,
     textColor: Color,
-    primaryColor: Color,
+    onPlaySong: (SongItem) -> Unit,
     onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
-    onSongLongPress: (SongItem) -> Unit = {}
+    onPlaylistClick: (CommunityPlaylistData) -> Unit,
+    onSongLongPress: (SongItem) -> Unit = {},
+    onArtistClick: (ArtistItem) -> Unit = {}
+) {
+    if (isLoading && shelves.isEmpty()) {
+        HomeShelfSkeleton()
+        return
+    }
+
+    shelves.forEachIndexed { index, shelf ->
+        if (index > 0) Spacer(modifier = Modifier.height(40.dp))
+
+        HomeYTMusicShelf(
+            shelf = shelf,
+            textColor = textColor,
+            onPlaySong = onPlaySong,
+            onSongLongPress = onSongLongPress,
+            onPlayPlaylist = onPlayPlaylist,
+            onPlaylistClick = onPlaylistClick,
+            onArtistClick = onArtistClick
+        )
+    }
+}
+
+@Composable
+private fun HomeYTMusicShelf(
+    shelf: HomePage.Section,
+    textColor: Color,
+    onPlaySong: (SongItem) -> Unit,
+    onSongLongPress: (SongItem) -> Unit,
+    onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
+    onPlaylistClick: (CommunityPlaylistData) -> Unit,
+    onArtistClick: (ArtistItem) -> Unit
 ) {
     Column(
         modifier = Modifier.fillMaxWidth()
     ) {
+        val label = shelf.label
         Text(
-            text = "New releases",
+            text = shelf.title,
             color = textColor,
             fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 12.dp)
+            modifier = Modifier.padding(
+                bottom = if (label.isNullOrBlank()) 12.dp else 2.dp
+            )
         )
 
-        if (isLoading && albums.isEmpty()) {
-            NewReleasesSkeleton()
-        } else {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(end = 16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                items(albums.take(10)) { album ->
-                    NewReleaseCard(
-                        album = album,
-                        textColor = textColor,
-                        onPlayPlaylist = onPlayPlaylist,
-                        onSongLongPress = onSongLongPress
-                    )
-                }
+        if (!label.isNullOrBlank()) {
+            Text(
+                text = label,
+                color = textColor.copy(alpha = 0.55f),
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+        }
+
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(end = 16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(shelf.items.take(12)) { item ->
+                HomeYTMusicItemCard(
+                    item = item,
+                    textColor = textColor,
+                    onPlaySong = onPlaySong,
+                    onSongLongPress = onSongLongPress,
+                    onPlayPlaylist = onPlayPlaylist,
+                    onPlaylistClick = onPlaylistClick,
+                    onArtistClick = onArtistClick
+                )
             }
         }
     }
 }
 
+@Composable
+private fun HomeYTMusicItemCard(
+    item: YTItem,
+    textColor: Color,
+    onPlaySong: (SongItem) -> Unit,
+    onSongLongPress: (SongItem) -> Unit,
+    onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
+    onPlaylistClick: (CommunityPlaylistData) -> Unit,
+    onArtistClick: (ArtistItem) -> Unit
+) {
+    when (item) {
+        is SongItem -> RecentsCard(
+            song = item,
+            textColor = textColor,
+            onPlaySong = onPlaySong,
+            onSongLongPress = onSongLongPress
+        )
+
+        is AlbumItem -> HomeShelfAlbumCard(
+            album = item,
+            textColor = textColor,
+            onPlayPlaylist = onPlayPlaylist,
+            onSongLongPress = onSongLongPress
+        )
+
+        is PlaylistItem -> HomeShelfPlaylistCard(
+            playlist = item,
+            textColor = textColor,
+            onPlaylistClick = onPlaylistClick,
+            onSongLongPress = onSongLongPress
+        )
+
+        is ArtistItem -> HomeShelfArtistCard(
+            artist = item,
+            textColor = textColor,
+            onArtistClick = onArtistClick
+        )
+
+        else -> Unit
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun NewReleaseCard(
+fun HomeShelfAlbumCard(
     album: AlbumItem,
     textColor: Color,
     onPlayPlaylist: (String, List<SongItem>, Int) -> Unit,
@@ -3072,8 +3169,8 @@ fun NewReleaseCard(
 }
 
 @Composable
-fun NewReleasesSkeleton() {
-    val infiniteTransition = rememberInfiniteTransition(label = "newReleasesShimmer")
+fun HomeShelfSkeleton() {
+    val infiniteTransition = rememberInfiniteTransition(label = "homeShelfShimmer")
     val alpha by infiniteTransition.animateFloat(
         initialValue = 0.3f,
         targetValue = 0.7f,
@@ -3084,36 +3181,250 @@ fun NewReleasesSkeleton() {
         label = "alpha"
     )
 
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-        modifier = Modifier.fillMaxWidth()
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .width(180.dp)
+                .height(22.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color.Gray.copy(alpha = alpha))
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            repeat(3) {
+                Column(modifier = Modifier.width(124.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(124.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.Gray.copy(alpha = alpha))
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.8f)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.Gray.copy(alpha = alpha))
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.5f)
+                            .height(11.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.Gray.copy(alpha = alpha))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun HomeShelfPlaylistCard(
+    playlist: PlaylistItem,
+    textColor: Color,
+    onPlaylistClick: (CommunityPlaylistData) -> Unit,
+    onSongLongPress: (SongItem) -> Unit = {}
+) {
+    val context = LocalContext.current
+    val view = androidx.compose.ui.platform.LocalView.current
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val playSoundAndHaptic = {
+        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+        view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+    val longPressAndHaptic = {
+        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+        view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+    }
+    val coroutineScope = rememberCoroutineScope()
+    var isLoadingPlaylist by remember(playlist.id) { mutableStateOf(false) }
+    var cachedSongs by remember(playlist.id) { mutableStateOf<List<SongItem>?>(null) }
+    var cachedPlaylist by remember(playlist.id) { mutableStateOf<PlaylistItem?>(null) }
+
+    // Resolves the playlist's tracklist once (and caches it) so both the
+    // playlist-detail tap and the Quick Action long-press open instantly
+    // afterwards. Mirrors the other Home card loaders.
+    val resolvePlaylist: (onLoaded: (PlaylistItem, List<SongItem>) -> Unit) -> Unit = { onLoaded ->
+        val existing = cachedSongs
+        if (existing != null) {
+            onLoaded(cachedPlaylist ?: playlist, existing)
+        } else if (!isLoadingPlaylist) {
+            isLoadingPlaylist = true
+            coroutineScope.launch {
+                val page = withContext(Dispatchers.IO) {
+                    runCatching { YouTube.playlist(playlist.id).getOrNull() }.getOrNull()
+                }
+                val songs = page?.songs.orEmpty()
+                isLoadingPlaylist = false
+                if (songs.isNotEmpty()) {
+                    cachedSongs = songs
+                    cachedPlaylist = page?.playlist ?: playlist
+                    onLoaded(page?.playlist ?: playlist, songs)
+                } else {
+                    Toast.makeText(context, "Couldn't load \"${playlist.title}\"", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val openPlaylist = {
+        if (!isLoadingPlaylist) {
+            playSoundAndHaptic()
+            resolvePlaylist { resolved, songs ->
+                onPlaylistClick(CommunityPlaylistData(resolved, songs))
+            }
+        }
+    }
+
+    val openQuickActions = {
+        if (!isLoadingPlaylist) {
+            longPressAndHaptic()
+            resolvePlaylist { _, songs ->
+                songs.firstOrNull()?.let { onSongLongPress(it) }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .width(124.dp)
+            .combinedClickable(
+                onClick = { openPlaylist() },
+                onLongClick = { openQuickActions() }
+            )
     ) {
-        repeat(3) {
-            Column(modifier = Modifier.width(124.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(124.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.Gray.copy(alpha = alpha))
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.8f)
-                        .height(14.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Gray.copy(alpha = alpha))
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.5f)
-                        .height(11.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Gray.copy(alpha = alpha))
+        val thumbnail = playlist.thumbnail
+        if (!thumbnail.isNullOrBlank()) {
+            AsyncImage(
+                model = thumbnail.toHighResThumbnail(),
+                contentDescription = playlist.title,
+                modifier = Modifier
+                    .size(124.dp)
+                    .clip(RoundedCornerShape(16.dp)),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(124.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Gray.copy(alpha = 0.25f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.QueueMusic,
+                    contentDescription = playlist.title,
+                    tint = textColor.copy(alpha = 0.6f),
+                    modifier = Modifier.size(40.dp)
                 )
             }
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = playlist.title,
+            color = textColor,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        Spacer(modifier = Modifier.height(2.dp))
+
+        Text(
+            text = listOfNotNull(
+                playlist.author?.name?.takeIf { it.isNotBlank() },
+                playlist.songCountText?.takeIf { it.isNotBlank() }
+            ).joinToString(" • ").ifBlank { "Playlist" },
+            color = textColor.copy(alpha = 0.55f),
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun HomeShelfArtistCard(
+    artist: ArtistItem,
+    textColor: Color,
+    onArtistClick: (ArtistItem) -> Unit
+) {
+    val context = LocalContext.current
+    val view = androidx.compose.ui.platform.LocalView.current
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val playSoundAndHaptic = {
+        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+        view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    Column(
+        modifier = Modifier
+            .width(124.dp)
+            .clickable {
+                playSoundAndHaptic()
+                onArtistClick(artist)
+            },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        val thumbnail = artist.thumbnail
+        if (!thumbnail.isNullOrBlank()) {
+            AsyncImage(
+                model = thumbnail.toHighResThumbnail(),
+                contentDescription = artist.title,
+                modifier = Modifier
+                    .size(124.dp)
+                    .clip(CircleShape),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(124.dp)
+                    .clip(CircleShape)
+                    .background(Color.Gray.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AccountCircle,
+                    contentDescription = artist.title,
+                    tint = textColor,
+                    modifier = Modifier.size(40.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = artist.title,
+            color = textColor,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(2.dp))
+
+        Text(
+            text = "Artist",
+            color = textColor.copy(alpha = 0.55f),
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
     }
 }
 
