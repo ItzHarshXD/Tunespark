@@ -19,6 +19,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.MarqueeSpacing
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -42,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -50,6 +53,9 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.C
@@ -76,6 +82,8 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Download
@@ -281,6 +289,40 @@ private fun buildKaraokeText(
  * one lift up with a small staggered delay, and the active line's words
  * highlight karaoke-style.
  */
+/**
+ * Single-line title/artist text that scrolls horizontally (marquee) whenever
+ * the string is wider than the available space, matching the behaviour of
+ * other music players. When it fits it stays still and keeps [textAlign].
+ */
+@Composable
+private fun MarqueeText(
+    text: String,
+    fontSize: TextUnit,
+    fontWeight: FontWeight,
+    color: Color,
+    modifier: Modifier = Modifier,
+    textAlign: TextAlign = TextAlign.Center,
+    lineHeight: TextUnit = TextUnit.Unspecified
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        lineHeight = lineHeight,
+        textAlign = textAlign,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Clip,
+        modifier = modifier.basicMarquee(
+            iterations = Int.MAX_VALUE,
+            initialDelayMillis = 1200,
+            spacing = MarqueeSpacing(48.dp),
+            velocity = 40.dp
+        )
+    )
+}
+
 @Composable
 private fun LyricLineRow(
     text: String,
@@ -299,9 +341,10 @@ private fun LyricLineRow(
         Text(
             text = text,
             color = textColor.copy(alpha = 0.55f),
-            fontSize = 22.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 32.sp,
+            fontSize = 27.sp,
+            fontWeight = FontWeight.Bold,
+            lineHeight = 35.sp,
+            letterSpacing = (-0.3).sp,
             textAlign = TextAlign.Center,
             style = LocalTextStyle.current.copy(
                 lineHeightStyle = LineHeightStyle(
@@ -409,9 +452,10 @@ private fun LyricLineRow(
         Text(
             text = displayText,
             color = textColor.copy(alpha = animatedAlpha),
-            fontSize = 23.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 33.sp,
+            fontSize = 28.sp,
+            fontWeight = FontWeight.ExtraBold,
+            lineHeight = 36.sp,
+            letterSpacing = (-0.35).sp,
             style = LocalTextStyle.current.copy(
                 lineHeightStyle = LineHeightStyle(
                     alignment = LineHeightStyle.Alignment.Center,
@@ -844,10 +888,25 @@ fun RadioScreen(
 ) {
     var isAodMode by remember { mutableStateOf(false) }
     var showCastDialog by remember { mutableStateOf(false) }
+    // Full-screen player (portrait): hides the top controls, pulls the song
+    // header to the top and swaps the action strip above the progress slider so
+    // lyrics/up-next fill the screen. Kept here so the transition animation and
+    // back-gesture handling stay in sync with the player layout.
+    var isFullPlayerMode by remember { mutableStateOf(false) }
+    val fullscreenTransition = animateFloatAsState(
+        targetValue = if (isFullPlayerMode) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = 380,
+            easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+        ),
+        label = "FullPlayerTransition"
+    )
 
     BackHandler {
         if (isAodMode) {
             isAodMode = false
+        } else if (isFullPlayerMode) {
+            isFullPlayerMode = false
         } else {
             onNavigate(AppScreen.HOME)
         }
@@ -867,6 +926,11 @@ fun RadioScreen(
         window
     }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // Full-screen mode is a portrait layout concept; drop back to the normal
+    // layout when the device is rotated to landscape.
+    LaunchedEffect(isLandscape) {
+        if (isLandscape) isFullPlayerMode = false
+    }
     val nowPlayingScrollState = rememberScrollState()
     val keepScreenOnSetting = remember(context) { com.tunespark.music.SessionManager.getKeepScreenOn(context) }
     val isCommentaryEnabled = remember(context) { com.tunespark.music.SessionManager.isCommentaryEnabled(context) }
@@ -1040,6 +1104,13 @@ fun RadioScreen(
     var duration by remember { mutableStateOf(0L) }
     var activeTab by remember(context) { mutableStateOf(com.tunespark.music.SessionManager.getRadioLayoutState(context)) }
 
+    // Full-screen mode lives inside the lyrics / up-next panel. Returning to
+    // the disc view (thumbnail tap, tab-bar toggle, etc.) exits it so the top
+    // controls and disc layout come back together.
+    LaunchedEffect(activeTab) {
+        if (activeTab == "none") isFullPlayerMode = false
+    }
+
     val rotation = remember { Animatable(0f) }
     LaunchedEffect(isPlaying) {
         if (isPlaying) {
@@ -1170,6 +1241,7 @@ fun RadioScreen(
         if (activeTab != "none") {
             audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1f)
             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            isFullPlayerMode = false
             activeTab = "none"
             com.tunespark.music.SessionManager.saveRadioLayoutState(context, "none")
         }
@@ -1977,8 +2049,26 @@ fun RadioScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Top
         ) {
-            // 1. Top Bar
+            // 1. Top Bar — slides/collapses away in full-screen player mode.
             if (!isLandscape) {
+                AnimatedVisibility(
+                    visible = !isFullPlayerMode,
+                    enter = fadeIn(tween(240)) + expandVertically(
+                        animationSpec = tween(
+                            durationMillis = 340,
+                            easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                        ),
+                        expandFrom = Alignment.Top
+                    ),
+                    exit = fadeOut(tween(150)) + shrinkVertically(
+                        animationSpec = tween(
+                            durationMillis = 320,
+                            easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                        ),
+                        shrinkTowards = Alignment.Top
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2193,6 +2283,7 @@ fun RadioScreen(
                         }
                     }
                 }
+                }
             }
 
             if (isLandscape) {
@@ -2355,23 +2446,20 @@ fun RadioScreen(
                                     ) { collapseLyricsOrQueue() }
                                     .then(headerSwipeModifier)
                             ) {
-                                Text(
+                                MarqueeText(
                                     text = currentSongTitle,
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = textColor,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
-                                Text(
+                                MarqueeText(
                                     text = if (currentSongArtist.isNotEmpty()) currentSongArtist else "TuneSpark",
                                     fontSize = 14.sp,
+                                    fontWeight = FontWeight.Normal,
                                     color = textColor.copy(alpha = 0.6f),
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier.fillMaxWidth()
                                 )
 
                                 if (!nowPlayingSourceLine.isNullOrBlank()) {
@@ -2768,12 +2856,63 @@ fun RadioScreen(
                         }
                     }
                 }
-            } else if (activeTab == "none") {
+            } else {
+                // Disc view ⇄ Lyrics / Up Next: a soft crossfade with a gentle
+                // scale and directional slide keeps the player feeling like one
+                // continuous surface as the panel opens or folds back to the disc.
+                AnimatedContent(
+                    targetState = activeTab == "none",
+                    transitionSpec = {
+                        val enteringDisc = targetState
+                        val enter = fadeIn(
+                            tween(
+                                durationMillis = 280,
+                                delayMillis = 30,
+                                easing = LinearOutSlowInEasing
+                            )
+                        ) + scaleIn(
+                            animationSpec = tween(
+                                durationMillis = 380,
+                                easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                            ),
+                            initialScale = 0.94f
+                        ) + slideInVertically(
+                            animationSpec = tween(
+                                durationMillis = 380,
+                                easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                            )
+                        ) { fullHeight -> if (enteringDisc) -(fullHeight / 14) else (fullHeight / 14) }
+                        val exit = fadeOut(
+                            tween(durationMillis = 200, easing = LinearOutSlowInEasing)
+                        ) + scaleOut(
+                            animationSpec = tween(
+                                durationMillis = 300,
+                                easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                            ),
+                            targetScale = 0.97f
+                        ) + slideOutVertically(
+                            animationSpec = tween(
+                                durationMillis = 300,
+                                easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                            )
+                        ) { fullHeight -> if (enteringDisc) (fullHeight / 14) else -(fullHeight / 14) }
+                        enter togetherWith exit
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    label = "PlayerViewTransition"
+                ) { showDiscView ->
+                if (showDiscView) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Top
+                ) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth()
-                        .then(if (isLandscape) Modifier.verticalScroll(nowPlayingScrollState) else Modifier),
+                        .fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
@@ -2973,20 +3112,21 @@ fun RadioScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
                     ) {
-                        Text(
+                        MarqueeText(
                             text = currentSongTitle,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
                             color = textColor,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 28.sp
+                            lineHeight = 28.sp,
+                            modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
+                        MarqueeText(
                             text = if (currentSongArtist.isNotEmpty()) currentSongArtist else "TuneSpark",
                             fontSize = 17.sp,
+                            fontWeight = FontWeight.Normal,
                             color = textColor.copy(alpha = 0.6f),
-                            textAlign = TextAlign.Center
+                            modifier = Modifier.fillMaxWidth()
                         )
 
                         if (!nowPlayingSourceLine.isNullOrBlank()) {
@@ -3101,8 +3241,22 @@ fun RadioScreen(
                     scope = scope,
                     modifier = Modifier.padding(vertical = 8.dp)
                 )
-            } else {
-                Spacer(modifier = Modifier.height(20.dp))
+                } // closes outer disc view Column
+                } else {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Top
+                ) {
+                val headerTopPadding by animateDpAsState(
+                    targetValue = if (isFullPlayerMode) 8.dp else 20.dp,
+                    animationSpec = tween(
+                        durationMillis = 380,
+                        easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                    ),
+                    label = "PlayerHeaderTopPadding"
+                )
+                Spacer(modifier = Modifier.height(headerTopPadding))
 
                 // 3. Current Song Details Row — replaced by the article card when a
                 // briefing commentary is playing. The slider, tabs, and content
@@ -3138,6 +3292,10 @@ fun RadioScreen(
                                 .size(64.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(secondaryColor)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { collapseLyricsOrQueue() }
                         ) {
                             if (!currentSongArtwork.isNullOrEmpty()) {
                                 AsyncImage(
@@ -3161,21 +3319,22 @@ fun RadioScreen(
                         Column(
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(
+                            MarqueeText(
                                 text = currentSongTitle,
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = textColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                textAlign = TextAlign.Start,
+                                modifier = Modifier.fillMaxWidth()
                             )
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text(
+                            MarqueeText(
                                 text = if (currentSongArtist.isNotEmpty()) currentSongArtist else "TuneSpark",
                                 fontSize = 14.sp,
+                                fontWeight = FontWeight.Normal,
                                 color = textColor.copy(alpha = 0.6f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                textAlign = TextAlign.Start,
+                                modifier = Modifier.fillMaxWidth()
                             )
                             if (!nowPlayingSourceLine.isNullOrBlank()) {
                                 Spacer(modifier = Modifier.height(2.dp))
@@ -3217,82 +3376,91 @@ fun RadioScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 3.5. Music Progress Slider and Times
-                Column(
+                AnimatedSliderTabSwap(
+                    progress = { fullscreenTransition.value },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                ) {
-                    Slider(
-                        value = currentPosition.toFloat().coerceIn(0f, if (duration > 0) duration.toFloat() else 1f),
-                        onValueChange = { newValue ->
-                            currentPosition = newValue.toLong()
-                            exoPlayer.seekTo(currentPosition)
-                        },
-                        valueRange = 0f..(if (duration > 0) duration.toFloat() else 1f),
-                        colors = SliderDefaults.colors(
-                            activeTrackColor = primaryColor,
-                            inactiveTrackColor = secondaryColor,
-                            thumbColor = primaryColor
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                        .weight(1f),
+                    normalTopPadding = 16.dp,
+                    normalGap = 16.dp,
+                    fullTopPadding = 0.dp,
+                    fullGap = 0.dp,
+                    slider = {
+                        // 3.5. Music Progress Slider and Times
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Slider(
+                                value = currentPosition.toFloat().coerceIn(0f, if (duration > 0) duration.toFloat() else 1f),
+                                onValueChange = { newValue ->
+                                    currentPosition = newValue.toLong()
+                                    exoPlayer.seekTo(currentPosition)
+                                },
+                                valueRange = 0f..(if (duration > 0) duration.toFloat() else 1f),
+                                colors = SliderDefaults.colors(
+                                    activeTrackColor = primaryColor,
+                                    inactiveTrackColor = secondaryColor,
+                                    thumbColor = primaryColor
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatDuration(currentPosition),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = textColor.copy(alpha = 0.6f)
-                        )
-                        Text(
-                            text = formatDuration(duration),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = textColor.copy(alpha = 0.6f)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 4. Tab Selector with Like & Share
-                RadioTabBar(
-                    activeTab = activeTab,
-                    onTabSelected = { newTab ->
-                        activeTab = newTab
-                        com.tunespark.music.SessionManager.saveRadioLayoutState(context, newTab)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = formatDuration(currentPosition),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = textColor.copy(alpha = 0.6f)
+                                )
+                                Text(
+                                    text = formatDuration(duration),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = textColor.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
                     },
-                    currentVideoId = currentVideoId,
-                    currentSongTitle = currentSongTitle,
-                    currentSongArtist = currentSongArtist,
-                    currentSong = currentRadioSong,
-                    onQuickAction = onOpenQuickActionForSong,
-                    downloadsVersion = downloadsVersion,
-                    onDownloadsChanged = onDownloadsChanged,
-                    isSignedIn = isSignedIn,
-                    isCasting = CastManager.isCasting,
-                    onCastClick = { showCastDialog = true },
-                    primaryColor = primaryColor,
-                    onPrimaryColor = onPrimaryColor,
-                    secondaryColor = secondaryColor,
-                    onSecondaryColor = onSecondaryColor,
-                    textColor = textColor,
-                    view = view,
-                    audioManager = audioManager,
-                    context = context,
-                    scope = scope,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                )
-
+                    tabBar = {
+                        // 4. Tab Selector with Like & Share
+                        RadioTabBar(
+                            activeTab = activeTab,
+                            onTabSelected = { newTab ->
+                                activeTab = newTab
+                                com.tunespark.music.SessionManager.saveRadioLayoutState(context, newTab)
+                            },
+                            currentVideoId = currentVideoId,
+                            currentSongTitle = currentSongTitle,
+                            currentSongArtist = currentSongArtist,
+                            currentSong = currentRadioSong,
+                            onQuickAction = onOpenQuickActionForSong,
+                            downloadsVersion = downloadsVersion,
+                            onDownloadsChanged = onDownloadsChanged,
+                            isSignedIn = isSignedIn,
+                            isCasting = CastManager.isCasting,
+                            onCastClick = { showCastDialog = true },
+                            primaryColor = primaryColor,
+                            onPrimaryColor = onPrimaryColor,
+                            secondaryColor = secondaryColor,
+                            onSecondaryColor = onSecondaryColor,
+                            textColor = textColor,
+                            view = view,
+                            audioManager = audioManager,
+                            context = context,
+                            scope = scope,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    },
+                    content = {
+                        Column(modifier = Modifier.fillMaxSize()) {
                 // 5. Content Area (Lyrics or Queue)
                 if (activeTab == "lyrics") {
                     LyricsProviderIndicator(
@@ -3371,8 +3539,11 @@ fun RadioScreen(
                             LazyColumn(
                                 state = listState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(top = 24.dp, bottom = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(16.dp)
+                                contentPadding = PaddingValues(
+                                    top = 24.dp,
+                                    bottom = if (!isLandscape) 88.dp else 8.dp
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(22.dp)
                             ) {
                                 itemsIndexed(lyricsLines) { index, line ->
                                     val isPlaceholder = lyricsLines.size == 1 &&
@@ -3550,6 +3721,9 @@ fun RadioScreen(
                                     }
                                 )
                             },
+                        contentPadding = PaddingValues(
+                            bottom = if (!isLandscape) 88.dp else 0.dp
+                        ),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         itemsIndexed(localQueue, key = { index, item -> item.mediaId }) { index, item ->
@@ -3651,9 +3825,67 @@ fun RadioScreen(
                         }
                     }
                 }
-            } // closes the else block of activeTab == "none"
+                        }
+                    }
+                )
+                } // closes tabbed view Column
+                } // closes else of if (showDiscView)
+                } // closes AnimatedContent content lambda
+            } // closes portrait/landscape else
         }
     }
+
+        // Full-screen toggle overlay: bottom-right over the lyrics / up-next
+        // panel only (never shown on the disc view). Mirrors the top-left back
+        // button's 56 dp circular surface, border and 24 dp icon.
+        AnimatedVisibility(
+            visible = !isLandscape && activeTab != "none",
+            enter = fadeIn(tween(200)) + scaleIn(
+                animationSpec = tween(
+                    durationMillis = 280,
+                    easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                ),
+                initialScale = 0.7f
+            ),
+            exit = fadeOut(tween(150)) + scaleOut(
+                animationSpec = tween(durationMillis = 200),
+                targetScale = 0.7f
+            ),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 24.dp, bottom = 16.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(weatherBgColor)
+                    .border(1.dp, weatherBorderColor, CircleShape)
+                    .clickable {
+                        audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1f)
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        isStopExpanded = false
+                        isFullPlayerMode = !isFullPlayerMode
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                AnimatedContent(
+                    targetState = isFullPlayerMode,
+                    transitionSpec = {
+                        (fadeIn(tween(220)) + scaleIn(initialScale = 0.7f)) togetherWith
+                            (fadeOut(tween(150)) + scaleOut(targetScale = 0.7f))
+                    },
+                    label = "FullscreenButtonIcon"
+                ) { fullscreen ->
+                    Icon(
+                        imageVector = if (fullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                        contentDescription = if (fullscreen) "Exit full screen" else "Full screen",
+                        tint = weatherTextColor,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
 
         // AOD layer: pure-black full-screen canvas with only the clock, disc and
         // song title. It fades in above the player so the transition is seamless.
@@ -3683,6 +3915,107 @@ fun RadioScreen(
             show = showCastDialog,
             onDismiss = { showCastDialog = false }
         )
+    }
+}
+
+/**
+ * Shared vertical stack for the progress slider and the Lyrics / Up Next /
+ * action strip. In normal mode the slider sits above the strip; in full-screen
+ * player mode the slider fades out and is removed from the layout while the
+ * strip glides up to sit directly under the song header and the content below
+ * expands into the freed space. Everything is measured/placed in one pass from
+ * a single animated [progress] value (0 = normal, 1 = full-screen), so the
+ * motion tracks at native frame rate without per-frame recomposition.
+ */
+@Composable
+private fun AnimatedSliderTabSwap(
+    progress: () -> Float,
+    modifier: Modifier = Modifier,
+    normalTopPadding: Dp = 16.dp,
+    normalGap: Dp = 16.dp,
+    fullTopPadding: Dp = 0.dp,
+    fullGap: Dp = 0.dp,
+    slider: @Composable () -> Unit,
+    tabBar: @Composable () -> Unit,
+    content: (@Composable () -> Unit)? = null
+) {
+    Layout(
+        modifier = modifier,
+        content = {
+            slider()
+            tabBar()
+            if (content != null) {
+                content()
+            }
+        }
+    ) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val p = progress().coerceIn(0f, 1f)
+
+        val sliderPlaceable = measurables[0].measure(Constraints(maxWidth = width))
+        val tabPlaceable = measurables[1].measure(Constraints(maxWidth = width))
+
+        val nTop = normalTopPadding.roundToPx()
+        val nGap = normalGap.roundToPx()
+        val fTop = fullTopPadding.roundToPx()
+        val fGap = fullGap.roundToPx()
+        val sliderH = sliderPlaceable.height
+        val tabH = tabPlaceable.height
+
+        // Normal: slider -> gap -> strip -> content.
+        // Full-screen: strip -> content (the slider is omitted entirely).
+        val normalSliderY = nTop
+        val normalTabY = nTop + sliderH + nGap
+        val fullTabY = fTop
+
+        val tabY = (normalTabY + (fullTabY - normalTabY) * p).roundToInt()
+        val sliderBottom = normalSliderY + sliderH
+
+        // The slider fades out as the strip rises into its lane and only fades
+        // back in once the strip has dropped fully below it again. That keeps
+        // the two from ever visibly overlapping in either direction.
+        val sliderAlpha = ((tabY - sliderBottom).toFloat() / nGap.coerceAtLeast(1).toFloat())
+            .coerceIn(0f, 1f)
+        val contentTop = tabY + tabH + (fGap * p).roundToInt()
+
+        val hasContent = content != null && measurables.size > 2
+        val boundedHeight = hasContent && constraints.hasBoundedHeight
+        val layoutHeight = if (boundedHeight) {
+            constraints.maxHeight
+        } else {
+            maxOf(normalTabY + tabH, fullTabY + tabH + fGap)
+        }
+        val contentHeight = if (boundedHeight) {
+            (constraints.maxHeight - contentTop).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val contentPlaceable = if (hasContent) {
+            if (boundedHeight) {
+                measurables[2].measure(
+                    Constraints(
+                        minWidth = width,
+                        maxWidth = width,
+                        minHeight = contentHeight,
+                        maxHeight = contentHeight
+                    )
+                )
+            } else {
+                measurables[2].measure(Constraints(maxWidth = width))
+            }
+        } else {
+            null
+        }
+
+        layout(width, layoutHeight) {
+            if (sliderAlpha > 0.001f) {
+                sliderPlaceable.placeWithLayer(0, normalSliderY) {
+                    alpha = sliderAlpha
+                }
+            }
+            tabPlaceable.placeRelative(0, tabY)
+            contentPlaceable?.placeRelative(0, contentTop)
+        }
     }
 }
 
