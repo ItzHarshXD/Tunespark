@@ -1785,6 +1785,9 @@ fun MainPlayerScreen(
     // opened from a playlist the user owns (enables the "Remove song" action).
     var quickActionPlaylistId by remember { mutableStateOf<String?>(null) }
     var quickActionPlaylistName by remember { mutableStateOf<String?>(null) }
+    // Queue context of a song opened from Up Next — the unique MediaItem mediaId
+    // (handles repeated songs) enables the queue-only "Remove from queue" action.
+    var quickActionQueueMediaId by remember { mutableStateOf<String?>(null) }
     // Bumped after a successful removal so PlaylistsScreen reloads its song list.
     var playlistContentVersion by remember { mutableStateOf(0) }
     // Bumped whenever a song/playlist download finishes so every screen that
@@ -1796,6 +1799,7 @@ fun MainPlayerScreen(
         focusManager.clearFocus(force = true)
         quickActionPlaylistId = null
         quickActionPlaylistName = null
+        quickActionQueueMediaId = null
         quickActionInitialDialog = null
         quickActionSong = song
     }
@@ -1805,7 +1809,19 @@ fun MainPlayerScreen(
         focusManager.clearFocus(force = true)
         quickActionPlaylistId = null
         quickActionPlaylistName = null
+        quickActionQueueMediaId = null
         quickActionInitialDialog = dialog
+        quickActionSong = song
+    }
+
+    // Radio Up Next queue row menu: opens the full Quick Action sheet for that
+    // specific queue occurrence, enabling the queue-only "Remove from queue".
+    val showQuickActionForQueueSong: (SongItem, String) -> Unit = { song, mediaId ->
+        focusManager.clearFocus(force = true)
+        quickActionPlaylistId = null
+        quickActionPlaylistName = null
+        quickActionInitialDialog = null
+        quickActionQueueMediaId = mediaId
         quickActionSong = song
     }
 
@@ -1970,6 +1986,32 @@ fun MainPlayerScreen(
                 }
                 initialArtistNavRequest++
                 navigateHandler(AppScreen.PLAYLISTS)
+            }
+        }
+    }
+
+    // Remove from queue: drops the exact queue occurrence the sheet was opened
+    // from (the sheet only offers this action in that context).
+    val onQuickActionRemoveFromQueue: (SongItem) -> Unit = { song ->
+        quickActionSong = null
+        quickActionInitialDialog = null
+        val mediaId = quickActionQueueMediaId
+        quickActionQueueMediaId = null
+        if (mediaId == null) {
+            Toast.makeText(context, "Couldn't remove the song from the queue.", Toast.LENGTH_SHORT).show()
+        } else {
+            var index = -1
+            for (i in 0 until exoPlayer.mediaItemCount) {
+                if (exoPlayer.getMediaItemAt(i).mediaId == mediaId) {
+                    index = i
+                    break
+                }
+            }
+            if (index != -1) {
+                exoPlayer.removeMediaItem(index)
+                Toast.makeText(context, "Removed '${song.title}' from queue", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Couldn't remove the song from the queue.", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -2682,6 +2724,8 @@ fun MainPlayerScreen(
                     },
                     nowPlayingSourceLine = nowPlayingSourceLine,
                     onOpenQuickActionForSong = showQuickActionForRadio,
+                    onOpenQuickActionForQueueSong = showQuickActionForQueueSong,
+                    onArtistClick = onQuickActionOpenArtist,
                     downloadsVersion = downloadsVersion,
                     onDownloadsChanged = { downloadsVersion++ },
                     fullPlayerProgress = fullPlayerProgress
@@ -2766,6 +2810,7 @@ fun MainPlayerScreen(
                 onDismiss = {
                     quickActionSong = null
                     quickActionInitialDialog = null
+                    quickActionQueueMediaId = null
                 },
                 onLike = onQuickActionLike,
                 onStartRadio = onQuickActionStartRadio,
@@ -2774,6 +2819,7 @@ fun MainPlayerScreen(
                 onShare = onQuickActionShare,
                 onOpenArtist = onQuickActionOpenArtist,
                 onRemoveFromPlaylist = if (quickActionPlaylistId != null) onQuickActionRemoveFromPlaylist else null,
+                onRemoveFromQueue = if (quickActionQueueMediaId != null) onQuickActionRemoveFromQueue else null,
                 initialDialog = quickActionInitialDialog,
                 downloadsVersion = downloadsVersion,
                 onDownloadsChanged = { downloadsVersion++ }

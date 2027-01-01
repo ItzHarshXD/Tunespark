@@ -136,6 +136,9 @@ fun QuickActionView(
     // Non-null only when the song sits in a playlist the user owns — enables the
     // "Remove song" action (see PlaylistsScreen's playlist-detail rows).
     onRemoveFromPlaylist: ((SongItem) -> Unit)? = null,
+    // Non-null only when the sheet was opened from the Up Next queue — enables
+    // the queue-only "Remove from queue" action.
+    onRemoveFromQueue: ((SongItem) -> Unit)? = null,
     // Opens the sheet straight on a specific dialog (used by the Radio screen).
     initialDialog: QuickActionDialog? = null,
     // Bumped by the host after a download so the Download button refreshes.
@@ -462,7 +465,47 @@ fun QuickActionView(
                         .background(textColor.copy(alpha = 0.07f))
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                val removeFromQueueAction = onRemoveFromQueue
+                if (removeFromQueueAction != null) {
+                    // Queue-only action, shown as its own stand-alone button at
+                    // the top of the sheet rather than inside the action grid.
+                    Spacer(modifier = Modifier.height(14.dp))
+                    val view = LocalView.current
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(accentColor.copy(alpha = 0.10f))
+                            .border(1.dp, accentColor.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                            .clickable {
+                                (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
+                                    .playSoundEffect(AudioManager.FX_KEY_CLICK, 1.0f)
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                removeFromQueueAction(currentSong)
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RemoveCircleOutline,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Remove from queue",
+                            color = accentColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                } else {
+                    Spacer(modifier = Modifier.height(20.dp))
+                }
 
                 // Quick actions — five per row, each row spanning the full sheet
                 // width, so buttons wrap below left-aligned instead of scrolling.

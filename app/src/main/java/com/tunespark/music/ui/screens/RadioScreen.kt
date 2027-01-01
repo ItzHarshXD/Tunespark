@@ -8,6 +8,7 @@ import android.os.Vibrator
 import android.os.VibrationEffect
 import android.os.Build
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -105,6 +107,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.gestures.awaitFirstDown
 import android.view.SoundEffectConstants
 import android.view.HapticFeedbackConstants
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -525,6 +528,303 @@ private fun mediaItemToSongItem(item: MediaItem?): SongItem? {
     )
 }
 
+/**
+ * Wraps a queue row with a horizontal swipe-to-remove gesture. The row follows
+ * the finger and reveals a red "Remove" hint behind it; releasing past the
+ * distance threshold — or throwing it quickly — animates the row off-screen and
+ * invokes [onRemove]. The gesture is disabled whenever [swipeEnabled] is false,
+ * which the Up Next list ties to the long-press reorder state so the two
+ * gestures never compete.
+ */
+@Composable
+private fun SwipeToRemoveQueueRow(
+    mediaId: String,
+    swipeEnabled: Boolean,
+    onRemove: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val thresholdPx = remember(density, configuration.screenWidthDp) {
+        with(density) {
+            maxOf(96.dp.toPx(), configuration.screenWidthDp.dp.toPx() * 0.30f)
+        }
+    }
+    val flingVelocityPxPerSecond = remember(density) { with(density) { 700.dp.toPx() } }
+    val minFlingDistancePx = remember(density) { with(density) { 28.dp.toPx() } }
+    val maxDragPx = remember(density, configuration.screenWidthDp) {
+        with(density) { (configuration.screenWidthDp.dp.toPx() * 0.55f).coerceAtLeast(180.dp.toPx()) }
+    }
+    val exitPx = remember(density, configuration.screenWidthDp) {
+        with(density) { configuration.screenWidthDp.dp.toPx() }
+    }
+    val offsetX = remember(mediaId) { Animatable(0f) }
+    var isRemoving by remember(mediaId) { mutableStateOf(false) }
+    val swipeColor = Color(0xFFFF3B30)
+
+    Box(modifier = modifier) {
+        // Background reveal behind the row.
+        Row(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer {
+                    // Stay fully transparent at rest so queue rows keep their
+                    // original background; the red reveal only appears while
+                    // the row is being swiped.
+                    alpha = (abs(offsetX.value) / thresholdPx).coerceIn(0f, 1f)
+                }
+                .clip(RoundedCornerShape(12.dp))
+                .background(swipeColor.copy(alpha = 0.14f))
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            QueueRemoveHint(
+                positiveDrag = true,
+                offsetProvider = { offsetX.value },
+                thresholdPx = thresholdPx,
+                color = swipeColor
+            )
+            QueueRemoveHint(
+                positiveDrag = false,
+                offsetProvider = { offsetX.value },
+                thresholdPx = thresholdPx,
+                color = swipeColor
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = offsetX.value }
+                .pointerInput(mediaId, swipeEnabled, isRemoving) {
+                    if (!swipeEnabled || isRemoving) return@pointerInput
+                    val velocityTracker = VelocityTracker()
+                    detectHorizontalDragGestures(
+                        onDragStart = { velocityTracker.resetTracking() },
+                        onDragCancel = {
+                            scope.launch {
+                                offsetX.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMedium
+                                    )
+                                )
+                            }
+                        },
+                        onDragEnd = {
+                            val velocityX = velocityTracker.calculateVelocity().x
+                            val currentOffset = offsetX.value
+                            val absOffset = abs(currentOffset)
+                            val shouldRemove = !isRemoving && (
+                                absOffset >= thresholdPx ||
+                                    (abs(velocityX) >= flingVelocityPxPerSecond &&
+                                        absOffset >= minFlingDistancePx)
+                                )
+                            if (shouldRemove) {
+                                isRemoving = true
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                val direction = when {
+                                    absOffset >= minFlingDistancePx ->
+                                        if (currentOffset >= 0f) 1f else -1f
+                                    velocityX >= 0f -> 1f
+                                    else -> -1f
+                                }
+                                scope.launch {
+                                    offsetX.animateTo(
+                                        targetValue = direction * exitPx,
+                                        animationSpec = tween(
+                                            durationMillis = 180,
+                                            easing = LinearOutSlowInEasing
+                                        )
+                                    )
+                                    onRemove()
+                                }
+                            } else {
+                                scope.launch {
+                                    offsetX.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMedium
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    ) { change, dragAmount ->
+                        change.consume()
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        val target = (offsetX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
+                        scope.launch { offsetX.snapTo(target) }
+                    }
+                }
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun QueueRemoveHint(
+    positiveDrag: Boolean,
+    offsetProvider: () -> Float,
+    thresholdPx: Float,
+    color: Color
+) {
+    Row(
+        modifier = Modifier.graphicsLayer {
+            val drag = offsetProvider()
+            val active = if (positiveDrag) drag > 0f else drag < 0f
+            alpha = if (active) (abs(drag) / thresholdPx).coerceIn(0f, 1f) else 0f
+        },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Default.Delete,
+            contentDescription = "Remove from queue",
+            tint = color,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = "Remove",
+            color = color,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Shared row renderer for the Up Next queue (portrait and landscape). Wires the
+ * tap-to-play action, vertical drag-reorder transform, swipe-to-remove gesture
+ * and the per-song three-dot button that opens Quick Action View.
+ */
+@Composable
+private fun QueueSongRow(
+    item: MediaItem,
+    isCurrent: Boolean,
+    isCommentary: Boolean,
+    isDragged: Boolean,
+    swipeEnabled: Boolean,
+    dragOffsetProvider: () -> Float,
+    textColor: Color,
+    secondaryColor: Color,
+    commentaryTitleColor: Color? = null,
+    onSelect: () -> Unit,
+    onQuickAction: ((SongItem, String) -> Unit)?,
+    onRemove: () -> Unit
+) {
+    val title = item.mediaMetadata.title?.toString() ?: "Unknown Song"
+    val artist = item.mediaMetadata.artist?.toString() ?: "Unknown Artist"
+    val artworkUri = item.mediaMetadata.artworkUri
+    val songItem = remember(item) { mediaItemToSongItem(item) }
+
+    SwipeToRemoveQueueRow(
+        mediaId = item.mediaId,
+        swipeEnabled = swipeEnabled,
+        onRemove = onRemove,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .zIndex(if (isDragged) 10f else 1f)
+                .graphicsLayer {
+                    if (isDragged) {
+                        translationY = dragOffsetProvider()
+                        scaleX = 1.05f
+                        scaleY = 1.05f
+                        shadowElevation = 8.dp.toPx()
+                    }
+                }
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    when {
+                        isCurrent -> secondaryColor
+                        isDragged -> secondaryColor.copy(alpha = 0.15f)
+                        else -> Color.Transparent
+                    }
+                )
+                .clickable(enabled = swipeEnabled && !isDragged) { onSelect() }
+                .padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(secondaryColor)
+            ) {
+                if (artworkUri != null) {
+                    AsyncImage(
+                        model = artworkUri.toString(),
+                        contentDescription = "Queue Artwork",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else if (isCommentary) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("✨", fontSize = 20.sp)
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("🎵", fontSize = 20.sp)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 15.sp,
+                    fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
+                    color = if (isCommentary && commentaryTitleColor != null) commentaryTitleColor else textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = artist,
+                    fontSize = 12.sp,
+                    color = textColor.copy(alpha = 0.6f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (onQuickAction != null && songItem != null) {
+                IconButton(
+                    onClick = { onQuickAction(songItem, item.mediaId) },
+                    enabled = swipeEnabled && !isDragged,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "More actions for $title",
+                        tint = textColor.copy(alpha = 0.6f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun RadioTabBar(
     activeTab: String,
@@ -881,6 +1181,8 @@ fun RadioScreen(
     lyricsProviderOverride: String? = null,
     onLyricsProviderSelected: (String?) -> Unit = {},
     onOpenQuickActionForSong: (SongItem, QuickActionDialog) -> Unit = { _, _ -> },
+    onOpenQuickActionForQueueSong: (SongItem, String) -> Unit = { _, _ -> },
+    onArtistClick: (String, String) -> Unit = { _, _ -> },
     downloadsVersion: Int = 0,
     onDownloadsChanged: () -> Unit = {},
     fullPlayerProgress: Animatable<Float, *>? = null,
@@ -1245,6 +1547,36 @@ fun RadioScreen(
             activeTab = "none"
             com.tunespark.music.SessionManager.saveRadioLayoutState(context, "none")
         }
+    }
+
+    // Opens the currently playing track's artist page. Queue metadata usually
+    // carries no artist browse id, so pass the parsed first artist name and let
+    // the host resolve it (same path as Quick Action's "Go to artist").
+    val openCurrentArtist: () -> Unit = {
+        val artist = currentRadioSong?.artists?.firstOrNull { it.name.isNotBlank() }
+        val artistName = artist?.name?.takeIf { it.isNotBlank() }
+            ?: currentSongArtist.substringBefore(",").trim()
+        if (artistName.isNotBlank()) {
+            audioManager.playSoundEffect(AudioManager.FX_KEY_CLICK, 1f)
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            onArtistClick(artist?.id.orEmpty(), artistName)
+        }
+    }
+
+    // Removes a single queue occurrence by its unique mediaId so repeated songs
+    // only lose the row the user swiped / removed from Quick Action.
+    val removeQueueItem: (String) -> Unit = { mediaId ->
+        var index = -1
+        for (i in 0 until exoPlayer.mediaItemCount) {
+            if (exoPlayer.getMediaItemAt(i).mediaId == mediaId) {
+                index = i
+                break
+            }
+        }
+        if (index != -1) {
+            exoPlayer.removeMediaItem(index)
+        }
+        localQueue = localQueue.filterNot { it.mediaId == mediaId }
     }
 
     // Stable seek callback so the lyrics rows do not recompose on every
@@ -1700,96 +2032,25 @@ fun RadioScreen(
             itemsIndexed(localQueue, key = { index, item -> item.mediaId }) { index, item ->
                 val isCurrent = item.mediaId == (playQueue.getOrNull(currentTrackIndex)?.mediaId ?: "")
                 val isCommentary = item.mediaId.startsWith("commentary_")
-
-                val title = item.mediaMetadata.title?.toString() ?: "Unknown Song"
-                val artist = item.mediaMetadata.artist?.toString() ?: "Unknown Artist"
-                val artworkUri = item.mediaMetadata.artworkUri
-
                 val isDragged = item.mediaId == draggedId
-                val zIndexValue = if (isDragged) 10f else 1f
 
                 Column(modifier = Modifier.fillMaxWidth()) {
                     // Highlightable line before the item
                     DropIndicatorLine(isHighlighted = draggedId != null && hoverIndex == index)
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .zIndex(zIndexValue)
-                            .graphicsLayer {
-                                // dragOffset is read in the draw phase, so every drag
-                                // movement frame only invalidates this row's layer —
-                                // the row composable itself never recomposes while the
-                                // song is being dragged across the queue.
-                                if (draggedId == item.mediaId) {
-                                    this.translationY = dragOffset
-                                    this.scaleX = 1.05f
-                                    this.scaleY = 1.05f
-                                    this.shadowElevation = 8.dp.toPx()
-                                }
-                            }
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isCurrent) secondaryColor else if (isDragged) secondaryColor.copy(alpha = 0.15f) else Color.Transparent)
-                            .clickable(enabled = draggedId == null) {
-                                exoPlayer.seekToDefaultPosition(index)
-                            }
-                            .padding(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(secondaryColor)
-                        ) {
-                            if (artworkUri != null) {
-                                AsyncImage(
-                                    model = artworkUri.toString(),
-                                    contentDescription = "Queue Artwork",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
-                            } else if (isCommentary) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("✨", fontSize = 20.sp)
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("🎵", fontSize = 20.sp)
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column(
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(
-                                text = title,
-                                fontSize = 15.sp,
-                                fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
-                                color = textColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = artist,
-                                fontSize = 12.sp,
-                                color = textColor.copy(alpha = 0.6f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    QueueSongRow(
+                        item = item,
+                        isCurrent = isCurrent,
+                        isCommentary = isCommentary,
+                        isDragged = isDragged,
+                        swipeEnabled = draggedId == null,
+                        dragOffsetProvider = { dragOffset },
+                        textColor = textColor,
+                        secondaryColor = secondaryColor,
+                        onSelect = { exoPlayer.seekToDefaultPosition(index) },
+                        onQuickAction = onOpenQuickActionForQueueSong,
+                        onRemove = { removeQueueItem(item.mediaId) }
+                    )
 
                     if (index == localQueue.size - 1) {
                         DropIndicatorLine(isHighlighted = draggedId != null && hoverIndex == localQueue.size)
@@ -2459,7 +2720,11 @@ fun RadioScreen(
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Normal,
                                     color = textColor.copy(alpha = 0.6f),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = currentSongArtist.isNotBlank()) {
+                                            openCurrentArtist()
+                                        }
                                 )
 
                                 if (!nowPlayingSourceLine.isNullOrBlank()) {
@@ -3126,7 +3391,11 @@ fun RadioScreen(
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Normal,
                             color = textColor.copy(alpha = 0.6f),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = currentSongArtist.isNotBlank()) {
+                                    openCurrentArtist()
+                                }
                         )
 
                         if (!nowPlayingSourceLine.isNullOrBlank()) {
@@ -3334,7 +3603,11 @@ fun RadioScreen(
                                 fontWeight = FontWeight.Normal,
                                 color = textColor.copy(alpha = 0.6f),
                                 textAlign = TextAlign.Start,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = currentSongArtist.isNotBlank()) {
+                                        openCurrentArtist()
+                                    }
                             )
                             if (!nowPlayingSourceLine.isNullOrBlank()) {
                                 Spacer(modifier = Modifier.height(2.dp))
@@ -3729,94 +4002,26 @@ fun RadioScreen(
                         itemsIndexed(localQueue, key = { index, item -> item.mediaId }) { index, item ->
                             val isCurrent = item.mediaId == (playQueue.getOrNull(currentTrackIndex)?.mediaId ?: "")
                             val isCommentary = item.mediaId.startsWith("commentary_")
-
-                            val title = item.mediaMetadata.title?.toString() ?: "Unknown Song"
-                            val artist = item.mediaMetadata.artist?.toString() ?: "Unknown Artist"
-                            val artworkUri = item.mediaMetadata.artworkUri
-
                             val isDragged = item.mediaId == draggedId
-                            val zIndexValue = if (isDragged) 10f else 1f
 
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 // Highlightable line before the item
                                 DropIndicatorLine(isHighlighted = draggedId != null && hoverIndex == index)
 
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .zIndex(zIndexValue)
-                                        .graphicsLayer {
-                                            // dragOffset read in the draw phase (see the
-                                            // portrait queue) — drag frames never recompose.
-                                            if (draggedId == item.mediaId) {
-                                                this.translationY = dragOffset
-                                                this.scaleX = 1.05f
-                                                this.scaleY = 1.05f
-                                                this.shadowElevation = 8.dp.toPx()
-                                            }
-                                        }
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (isCurrent) secondaryColor else if (isDragged) secondaryColor.copy(alpha = 0.15f) else Color.Transparent)
-                                        .clickable(enabled = draggedId == null) {
-                                            exoPlayer.seekToDefaultPosition(index)
-                                        }
-                                        .padding(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(secondaryColor)
-                                    ) {
-                                        if (artworkUri != null) {
-                                            AsyncImage(
-                                                model = artworkUri.toString(),
-                                                contentDescription = "Queue Artwork",
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentScale = ContentScale.Crop
-                                            )
-                                        } else if (isCommentary) {
-                                            Box(
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text("✨", fontSize = 20.sp)
-                                            }
-                                        } else {
-                                            Box(
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text("🎵", fontSize = 20.sp)
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.width(12.dp))
-
-                                    Column(
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text(
-                                            text = title,
-                                            fontSize = 15.sp,
-                                            fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
-                                            color = if (isCommentary) Color(0xFF5856D6) else textColor,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = artist,
-                                            fontSize = 12.sp,
-                                            color = textColor.copy(alpha = 0.6f),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
+                                QueueSongRow(
+                                    item = item,
+                                    isCurrent = isCurrent,
+                                    isCommentary = isCommentary,
+                                    isDragged = isDragged,
+                                    swipeEnabled = draggedId == null,
+                                    dragOffsetProvider = { dragOffset },
+                                    textColor = textColor,
+                                    secondaryColor = secondaryColor,
+                                    commentaryTitleColor = Color(0xFF5856D6),
+                                    onSelect = { exoPlayer.seekToDefaultPosition(index) },
+                                    onQuickAction = onOpenQuickActionForQueueSong,
+                                    onRemove = { removeQueueItem(item.mediaId) }
+                                )
 
                                 if (index == localQueue.size - 1) {
                                     DropIndicatorLine(isHighlighted = draggedId != null && hoverIndex == localQueue.size)
